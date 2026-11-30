@@ -1,11 +1,13 @@
 import {
-  medianTrialCount, postseasonsPerTrial, postseasonTrialCount, sampleMedian, simulateSeason, trialCount,
+  currentWeekDistribution, currentWeekEventPoints, currentWeekEventRates, currentWeekMoments,
+  medianTrialCount, postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, sampleMedian, simulateSeason, trialCount,
 } from './simulations.js';
 
 const sessionSnapshotKey = 'dashboard-builder-snapshots-v1';
 const lastRegularSeasonWeek = 14;
 const lineupSlotLabels = ['QB', 'RB1', 'RB2', 'WR1', 'WR2', 'TE', 'FLEX1', 'FLEX2', 'SUPERFLEX'];
 const defaultDeviationPercent = 20;
+const projectionExamplePosition = 'QB';
 let dashboardEvents;
 
 async function syncSleeper() {
@@ -62,7 +64,7 @@ function startDashboard(snapshots, initialView) {
   const teamOptions = [...teams.values()].sort((a,b) => a.name.localeCompare(b.name)).map(team => [team.id, team.name]);
   const state = {
     view, sort:'record', direction:-1, week:selectedWeek, isolate:teamOptions[0]?.[0],
-    team:data.teams[0]?.id, teamSection:'Assets', lineupWeek:selectedWeek, pickCoverage:80,
+    team:data.teams[0]?.id, teamSection:'Assets', lineupWeek:selectedWeek, pickCoverage:80, remainingProjection:1,
   };
   document.title = `${data.name} · Dynasty Dashboard`;
   document.querySelector('#league').textContent = data.name;
@@ -160,8 +162,6 @@ function startDashboard(snapshots, initialView) {
         : '<p>No matchups available for this selection.</p>'}${medianPanel()}`;
   }
 
-  // Fit player scoring variance from historical RotoWire projection errors, in squared PPR points.
-  const varianceCurves = {QB:[36.4098,1.5083], RB:[.6254,4.2599], WR:[6.8302,3.8625], TE:[2.4392,4.1774]};
   const medianForecasts = new Map();
 
   function medianPanel() {
@@ -174,83 +174,85 @@ function startDashboard(snapshots, initialView) {
       [forecast.final ? 'Final team score' : 'Projected team score', points(isolated.score)],
       ['Chance to beat median', `${points(isolated.win * 100, 1)}%`],
     ] : [];
-    const formulas = Object.entries(varianceCurves).map(([position, [intercept, slope]]) =>
-      `${position}: ${intercept.toFixed(4)} + ${slope.toFixed(4)}p`).join(' · ');
     return `<section class="analytics"><div class="heading"><div><h3>Median</h3>
-      <p>Games in progress use full-game projections. Finished games use actual points.</p></div>
+      <p>Forecasts keep points already scored and simulate the remaining NFL game time. Players marked Out keep their current score.</p></div>
       <div class="filters">${select('Isolate a team', 'isolate', teamOptions, state.isolate)}
       <button data-run-median ${forecast?.loading ? 'disabled' : ''}>${forecast?.loading ? 'Loading…' : 'Run Monte Carlo'}</button></div></div>
       ${forecast?.message ? `<p role="status">${html(forecast.message)}</p>` : ''}
       ${metrics.length ? `<dl class="metrics">${metrics.map(([label, value]) =>
         `<div class="card"><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>` : ''}
       <p>Forecasts use ${medianTrialCount.toLocaleString()} Monte Carlo trials with independent player scores.
-      Ties count as half a win. Finished scores are evaluated directly.</p>
-      <p>Variance in squared PPR points, fitted from historical projection errors. For a nonzero RotoWire pregame projection,
-      <var>p</var> is the projected PPR score with a minimum input of 2. A zero projection has zero variance.</p>
-      <p>${formulas}</p></section>`;
+      Ties count as half a win. Finished scores are evaluated directly.</p></section>`;
+  }
+
+  function matchupForecast(week) {
+    const {inputs, lastScored, players} = data.medianModel;
+    let lineups;
+    let final;
+    if (week <= lastScored) {
+      lineups = (data.weeks[week] ?? []).flat().map(row => ({id:row.id, fixed:row.points, mean:row.points, events:[]}));
+      final = true;
+    } else {
+      const snapshot = inputs?.[week];
+      if (!snapshot) throw Error('Matchup forecast inputs are unavailable. Sync Data to refresh them.');
+      const {matchups, schedule} = snapshot;
+      const games = new Map(schedule.filter(game => Number(game.week) === week).map(game => [String(game.game_id), game]));
+      if (!games.size) throw Error('The NFL schedule is unavailable for this week.');
+      const ended = game => game.status === 'complete' || game.status === 'canceled';
+      final = [...games.values()].every(ended);
+      const gameByTeam = new Map([...games.values()].flatMap(game => [[game.home,game], [game.away,game]]));
+      const projectionByPlayer = new Map();
+      for (const row of projectionWeeks?.[week] ?? []) {
+        if (row.company !== 'rotowire' || row.category !== 'proj' || !games.has(String(row.game_id))) continue;
+        const previous = projectionByPlayer.get(row.player_id);
+        if (!previous || row.last_modified > previous.last_modified) projectionByPlayer.set(row.player_id, row);
+      }
+      lineups = matchups.filter(row => row.matchup_id != null).map(row => {
+        const fixed = row.custom_points ?? row.points;
+        const team = {id:row.roster_id, fixed, mean:fixed, events:[]};
+        if (row.custom_points != null || final) return team;
+        const savedLineup = lineupWeeks?.[week]?.teams?.[row.roster_id];
+        if (!savedLineup?.length) throw Error(`Saved lineup unavailable for ${name(team.id)}.`);
+        for (const {playerId: id, pregamePoints} of savedLineup) {
+          if (!id || id === '0') continue;
+          const [nflTeam, position, injuryStatus] = players[id] ?? [];
+          const projection = projectionByPlayer.get(id);
+          const game = games.get(String(projection?.game_id)) ?? gameByTeam.get(nflTeam);
+          if (!game || ended(game) || injuryStatus?.toUpperCase() === 'OUT') continue;
+          const remaining = game.status === 'pre_game' ? 1 : game.remainingFraction;
+          if (!Number.isFinite(remaining)) {
+            throw Error(`The game clock for ${game.away} at ${game.home} is unavailable. Sync Data to refresh it.`);
+          }
+          const player = projectCurrentWeekPlayer(position ?? projection?.player?.position, pregamePoints, remaining);
+          team.mean += player.mean;
+          team.events.push(...player.events);
+        }
+        return team;
+      });
+    }
+    const byTeam = new Map(lineups.map(team => [team.id, team]));
+    if (lineups.length !== teams.size || byTeam.size !== teams.size ||
+        lineups.some(team => !teams.has(team.id) || !Number.isFinite(team.fixed))) {
+      throw Error('Complete scores for all league teams are required.');
+    }
+    return {lineups, byTeam, final};
+  }
+
+  let currentWeekForecast;
+  let currentWeekForecastError;
+  if (currentWeek > data.medianModel.lastScored && currentWeek <= data.medianModel.playoffStart) {
+    try {
+      currentWeekForecast = matchupForecast(currentWeek);
+    } catch (error) {
+      currentWeekForecastError = error.message;
+    }
   }
 
   function loadMedian(week) {
-    const {inputs, lastScored, players} = data.medianModel;
-    const validate = lineups => {
-      const ids = new Set(lineups.map(team => team.id));
-      if (lineups.length !== teams.size || ids.size !== teams.size || ids.size % 2 ||
-          [...ids].some(id => !teams.has(id)) || lineups.some(team => !Number.isFinite(team.fixed))) {
-        throw Error('Complete scores for an even number of league teams are required.');
-      }
-      return lineups;
-    };
-    if (week <= lastScored) {
-      const lineups = (data.weeks[week] ?? []).flat().map(row => ({id:row.id, fixed:row.points, players:[]}));
-      return {results:sampleMedian(validate(lineups)), final:true};
-    }
-    const snapshot = inputs?.[week];
-    if (!snapshot) throw Error('Median inputs are unavailable for this week in the published snapshot.');
-    const {matchups, schedule} = snapshot;
-    const games = new Map(schedule.filter(game => Number(game.week) === week).map(game => [String(game.game_id), game]));
-    if (!games.size) throw Error('The NFL schedule is unavailable for this week.');
-    const final = [...games.values()].every(game => game.status === 'complete');
-    const projections = projectionWeeks?.[week];
-    if (!final && !Array.isArray(projections)) {
-      throw Error('RotoWire projections are unavailable for this week in the published snapshot.');
-    }
-    const gameByTeam = new Map([...games.values()].flatMap(game => [[game.home,game], [game.away,game]]));
-    const projectionByPlayer = new Map();
-    for (const row of projections ?? []) {
-      if (row.company !== 'rotowire' || row.category !== 'proj' || !games.has(String(row.game_id))) continue;
-      const previous = projectionByPlayer.get(row.player_id);
-      if (!previous || row.last_modified > previous.last_modified) projectionByPlayer.set(row.player_id, row);
-    }
-    const lineups = matchups.filter(row => row.matchup_id != null).map(row => {
-      const team = {id:row.roster_id, fixed:row.custom_points ?? row.points, players:[]};
-      if (row.custom_points != null || final) return team;
-      const savedLineup = lineupWeeks?.[week]?.teams?.[row.roster_id];
-      if (!savedLineup?.length) throw Error(`Saved lineup unavailable for ${name(team.id)}.`);
-      const gameForPlayer = id =>
-        games.get(String(projectionByPlayer.get(id)?.game_id)) ?? gameByTeam.get(players[id]?.[0]);
-      // Keep completed points and replace any partial scores with full-game draws.
-      for (const [index, id] of row.starters.entries()) {
-        if (!id || id === '0' || gameForPlayer(id)?.status === 'complete') continue;
-        team.fixed -= row.starters_points?.[index] ?? row.players_points?.[id] ?? 0;
-      }
-      for (const {playerId: id, projectedPoints: mean} of savedLineup) {
-        // An empty slot adds zero points and zero variance.
-        if (!id || id === '0') continue;
-        const projection = projectionByPlayer.get(id);
-        const metadata = players[id];
-        const game = gameForPlayer(id);
-        if (!game && metadata) continue;
-        if (game?.status === 'complete') continue;
-        const ppr = projection?.stats?.pts_ppr;
-        const curve = varianceCurves[projection?.player?.position ?? metadata?.[1]];
-        if (!Number.isFinite(mean) || !Number.isFinite(ppr) || !curve) {
-          throw Error(`A usable RotoWire projection is missing for a starter on ${name(team.id)}.`);
-        }
-        team.players.push({mean, sd:ppr === 0 ? 0 : Math.sqrt(curve[0] + curve[1] * Math.max(2,ppr))});
-      }
-      return team;
-    });
-    return {results:sampleMedian(validate(lineups)), final};
+    if (week === currentWeek && currentWeekForecastError) throw Error(currentWeekForecastError);
+    const {lineups, final} = (week === currentWeek && currentWeekForecast) || matchupForecast(week);
+    if (lineups.length % 2) throw Error('An even number of league teams is required.');
+    return {results:sampleMedian(lineups), final};
   }
 
   function lineupSlotAverages(teamId) {
@@ -384,7 +386,7 @@ function startDashboard(snapshots, initialView) {
 
   function playoffModelReady() {
     const model = data.playoffModel;
-    return model.supported
+    return model.supported && !currentWeekForecastError
       && Array.from({length:model.schedule.length + 3}, (_, index) =>
         index < model.schedule.length ? data.medianModel.lastScored + 1 + index
           : data.medianModel.playoffStart + index - model.schedule.length
@@ -397,6 +399,7 @@ function startDashboard(snapshots, initialView) {
   }
 
   function playoffMean(week, teamId) {
+    if (week === currentWeek && currentWeekForecast) return currentWeekForecast.byTeam.get(teamId)?.mean;
     if (scoreFinalized(week, teamId)) {
       return data.weeks[week]?.flat().find(row => row.id === teamId)?.points;
     }
@@ -414,13 +417,15 @@ function startDashboard(snapshots, initialView) {
         const mean = playoffMean(week, id);
         const finalized = scoreFinalized(week, id);
         const override = useOverrides && !finalized ? scoreOverrides.get(`${week}:${id}`) : undefined;
-        return {id, mean, fixed:override ?? (finalized ? Math.round(mean * 100) : undefined)};
+        const currentLineup = week === currentWeek ? currentWeekForecast?.byTeam.get(id) : undefined;
+        return {id, mean, currentWeek:currentLineup, fixed:override ?? (finalized ? Math.round(mean * 100) : undefined)};
       }));
     });
     const playoffMeans = Array.from({length:3}, (_, round) => new Map(data.teams.map(team =>
       [team.id, playoffMean(data.medianModel.playoffStart + round, team.id)])));
     const {counts, ...results} = simulateSeason({
       leagueTeams: data.teams, weeklyGames, playoffMeans, medianGame, deviation, draftOrder,
+      currentWeekPlayoff: currentWeek === data.medianModel.playoffStart ? currentWeekForecast?.byTeam : undefined,
     });
     const rows = [...teams.values()].sort(compareStandings).map(team => counts.get(team.id));
     return {...results, rows};
@@ -430,7 +435,7 @@ function startDashboard(snapshots, initialView) {
 
   function simulationControls(ready, deviation, view) {
     return `<div class="card playoff-controls">
-        <label for="deviation-percent">Standard deviation multiplier (k)</label>
+        <label for="deviation-percent">Future-week standard deviation multiplier</label>
         <div class="deviation-control">
           <input id="deviation-percent" type="range" min="0" max="30" step="5" value="${deviation}">
           <output for="deviation-percent">${deviation}%</output>
@@ -537,7 +542,7 @@ function startDashboard(snapshots, initialView) {
       <div class="heading"><div><h2>${year} Draft Projections</h2>
       <p>Simulate ${trialCount.toLocaleString()} regular seasons and ${postseasonsPerTrial} postseasons per season.</p></div></div>
       ${simulationControls(ready, draftDeviation, 'draft')}
-      ${!ready ? '<p>Simulation requires a complete remaining schedule and lineup projections through Week 17.</p>'
+       ${!ready ? `<p>${html(currentWeekForecastError ?? 'Simulation requires a complete remaining schedule and lineup projections through Week 17.')}</p>`
         : draftResults ? `${projectedOwnershipBoard(year)}${probabilityHeatmap({
           title:'Draft position probabilities', rows:draftResults.rows, distribution:finishDistributions.postseason,
         })}` : ''}
@@ -558,7 +563,7 @@ function startDashboard(snapshots, initialView) {
       return `<section><h3>Week ${week}</h3>${editable ? `<div class="cards">${games.map(game =>
         `<div class="card">${game.map(row => {
           if (scoreFinalized(week, row.id)) {
-            return `<div class="override-team">${html(name(row.id))}<strong class="override-final">${points(row.points)}</strong></div>`;
+            return `<div class="override-team">${html(name(row.id))}<strong class="override-final">${points(playoffMean(week, row.id))}</strong></div>`;
           }
           const projection = playoffMean(week, row.id);
           const key = `${week}:${row.id}`;
@@ -579,10 +584,9 @@ function startDashboard(snapshots, initialView) {
         ${overrideWeeks}
         </div>
       </details>
-      <p>Scoring standard deviation is k × the team’s expected points for that week.
-      Expected points come from saved lineup projections through Week 17.</p>
-      ${!ready ? '<p>Simulation requires a complete remaining schedule, lineup projections for every simulated week, and a supported six-team bracket before the playoffs begin.</p>'
-      : playoffResults ? `<p>Results with k = ${playoffResults.deviationPercent}%.</p>
+      <p>The current week uses the NFL game clock and player scores to date. For future weeks, scoring standard deviation is the selected percentage of the team’s expected points.</p>
+      ${!ready ? `<p>${html(currentWeekForecastError ?? 'Simulation requires a complete remaining schedule, lineup projections for every simulated week, and a supported six-team bracket before the playoffs begin.')}</p>`
+      : playoffResults ? `<p>Results with future-week standard deviation set to ${playoffResults.deviationPercent}%.</p>
         ${simpleTable(['Team','Championship','Bye Qualification','Playoff Qualification','Expected Win Rate'],
         playoffResults.rows.map(row => [name(row.id), percent(row.champion, postseasonTrialCount), percent(row.bye), percent(row.qualified), percent(row.winRate)]))}
         ${probabilityHeatmap({
@@ -597,7 +601,44 @@ function startDashboard(snapshots, initialView) {
         : '<p>Run the simulation to see estimated probabilities.</p>'}`;
   }
 
+  function renderProjectionHistogram() {
+    const chart = content.querySelector('[data-projection-chart]');
+    const mean = state.remainingProjection;
+    const moments = currentWeekMoments(projectionExamplePosition);
+    const rateTime = mean / moments.mean;
+    const sd = Math.sqrt(moments.variance * rateTime);
+    const minScore = -5, maxScore = 50;
+    const binCount = maxScore - minScore;
+    const x = score => 100 * (score - minScore) / binCount;
+    const bins = Array(binCount).fill(0);
+    const {firstScore, probabilities} = currentWeekDistribution(projectionExamplePosition, rateTime);
+    probabilities.forEach((probability, index) => {
+      const score = firstScore + index;
+      if (score < 10 * minScore || score > 10 * maxScore) return;
+      const bin = Math.min(Math.floor(score / 10) - minScore, binCount - 1);
+      bins[bin] += probability;
+    });
+    const peak = 4 * Math.ceil(Math.max(...bins) * 25);
+    const summary = `Mean ${points(mean, 0)} ${mean === 1 ? 'point' : 'points'} · Standard deviation ${points(sd, 1)} points`;
+    content.querySelector('output[for="remaining-projection"]').value = mean;
+    content.querySelector('[data-projection-summary]').textContent = summary;
+    chart.setAttribute('aria-label', `Probability distribution of additional fantasy points from −5 to 50. ${summary}.`);
+    chart.innerHTML = `<div class="projection-plot">
+      ${[0, 1, 2, 3, 4].map(tick => `<div class="projection-gridline" style="--position:${tick * 25}%"><span>${peak * tick / 4}%</span></div>`).join('')}
+      <div class="projection-bars">${bins.map(bin => `<span style="--bar-height:${10000 * bin / peak}%"></span>`).join('')}</div>
+      <div class="projection-zero-line" style="--position:${x(0)}%"></div>
+      ${Array.from({length:binCount + 1}, (_, index) => {
+        const score = minScore + index;
+        const major = score % 5 === 0;
+        return `<span class="projection-tick${major ? ' projection-major-tick' : ''}" style="--position:${x(score)}%">${major ? `<span>${String(score).replace('-', '−')}</span>` : ''}</span>`;
+      }).join('')}
+      </div><div class="projection-axis">Additional fantasy points</div>`;
+  }
+
   function methodology() {
+    const moments = currentWeekMoments(projectionExamplePosition);
+    const outcomes = currentWeekEventPoints.join(', ').replaceAll('-', '−');
+    const rates = currentWeekEventRates[projectionExamplePosition].map(rate => `${rate}<var>k</var>`).join(', ');
     return `<h2>Methodology</h2>
       <section class="card analytics">
         <h3>Data</h3>
@@ -612,6 +653,33 @@ function startDashboard(snapshots, initialView) {
         <h3>Lineups</h3>
         <p>Completed weeks use the starters recorded by Sleeper. For upcoming games, the dashboard fills eligible slots to maximize the lineup’s total RotoWire projection under league scoring rules.</p>
         <p>Once a player’s NFL game starts, a Sleeper starter stays in their assigned slot and a bench player stays on the bench. The dashboard reoptimizes the remaining slots using players whose games have yet to start.</p>
+      </section>
+      <section class="card analytics">
+        <h3>Current week projections</h3>
+        <p>The current-week simulations in Median, Playoffs, and Draft Projections add simulated points to each team’s Sleeper score at the last sync. ESPN supplies the game clock. An unstarted game has a full game remaining. At halftime, half remains. Finished games and players marked Out keep their recorded points.</p>
+        <p>Each player’s additional points are drawn from a compound Poisson distribution with four possible outcomes (${outcomes} points) and respective rates (${rates}).</p>
+        <p>There are two parameters:</p>
+        <ul>
+          <li>The player involvement factor (<var>k</var>). We choose <var>k</var> so that, when <var>t</var> = 1, the expectation of the distribution is equal to the player's pregame projection.</li>
+          <li>The remaining time (<var>t</var>). Before the game, <var>t</var> = 1. At halftime, <var>t</var> = 0.5. If a player is marked "OUT", <var>t</var> = 0.</li>
+        </ul>
+        <p>This means we are always choosing the involvement factor to be proportional to the player's pregame projection, or specifically we select <var>k</var> = <var>p</var>/${moments.mean}.</p>
+        <p>The expectation is ${moments.mean}<var>kt</var> and the variance is ${moments.variance}<var>kt</var>. Poisson means and variances scale linearly with the rate scale <var>k</var> and time <var>t</var>. The standard deviation therefore scales with the square root of each.</p>
+        <figure class="projection-figure">
+          <figcaption>Distribution of additional points</figcaption>
+          <div class="projection-control">
+            <label for="remaining-projection"><span>Remaining projection (this is <var>p</var> x <var>t</var> = <var>k</var> x <var>t</var> x ${moments.mean})</span></label>
+            <div class="deviation-control"><input type="range" id="remaining-projection" min="1" max="25" step="1" value="${state.remainingProjection}">
+              <output for="remaining-projection">${state.remainingProjection}</output></div>
+          </div>
+          <p data-projection-summary></p>
+          <div data-projection-chart role="img"></div>
+        </figure>
+        <p>A player projected for 10 points at kickoff has the same distribution of additional points as a player projected for 20 points at halftime. Both have the same <var>kt</var>. We leave it to you to decide whether that feels natural.</p>
+        <details><summary>Archived player variance model</summary>
+        <p>The previous median forecast drew independent normal player scores around their full-game projections. Variance was fitted from historical RotoWire projection errors in squared PPR points. For nonzero projections, <var>p</var> was the projected PPR score floored at 2. A zero projection had zero variance. Standard deviation was the square root of the fitted variance.</p>
+        ${simpleTable(['Position','Variance'], [['QB','36.4098 + 1.5083p'], ['RB','0.6254 + 4.2599p'], ['WR','6.8302 + 3.8625p'], ['TE','2.4392 + 4.1774p']])}
+        </details>
       </section>
       <section class="card analytics">
         <h3>Playoffs</h3>
@@ -643,6 +711,7 @@ Both first-round winners ──► Play for 7th / 8th</pre>
       else tab.removeAttribute('aria-current');
     });
     content.innerHTML = {standings, matchups, teams:leagueTeams, draft, playoffs, methodology}[state.view]();
+    if (state.view === 'methodology') renderProjectionHistogram();
     const board = content.querySelector('.draft-scroll');
     if (board) {
       updateDraftFade(board);
@@ -710,6 +779,11 @@ Both first-round winners ──► Play for 7th / 8th</pre>
     }
   }, listenerOptions);
   content.addEventListener('input', event => {
+    if (event.target.id === 'remaining-projection') {
+      state.remainingProjection = event.target.valueAsNumber;
+      renderProjectionHistogram();
+      return;
+    }
     const {scoreOverride} = event.target.dataset;
     if (scoreOverride) {
       const input = event.target;

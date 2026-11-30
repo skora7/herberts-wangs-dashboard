@@ -13,8 +13,9 @@ from pyodide.http import pyfetch
 from build import (
     MAX_CONCURRENT_REQUESTS,
     REQUEST_TIMEOUT_SECONDS,
-    SLEEPER_API_URL,
+    ESPN_SCOREBOARD_URL,
     build_snapshots,
+    request_url,
 )
 
 async def sync_snapshots():
@@ -22,13 +23,18 @@ async def sync_snapshots():
 
     async def fetch_json(path):
         async with request_slots:
-            response = await pyfetch(
-                f"{SLEEPER_API_URL}/{path}",
-                cache="no-store",
-                signal=AbortSignal.timeout(REQUEST_TIMEOUT_SECONDS * 1000),
-            )
-            response.raise_for_status()
-            return await response.json()
+            try:
+                response = await pyfetch(
+                    request_url(path),
+                    cache="no-store",
+                    signal=AbortSignal.timeout(REQUEST_TIMEOUT_SECONDS * 1000),
+                )
+                response.raise_for_status()
+                return await response.json()
+            except Exception:
+                if path.startswith(ESPN_SCOREBOARD_URL):
+                    return {}
+                raise
 
     builder = build_snapshots()
     paths = next(builder)

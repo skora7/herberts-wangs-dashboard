@@ -8,6 +8,8 @@ from statistics import variance
 LEAGUE_ID = "1312004884693807104"
 SLEEPER_USERNAME = "skora"
 SLEEPER_API_URL = "https://api.sleeper.app"
+ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
+NFL_TEAM_ALIASES = {"JAC": "JAX", "LA": "LAR", "WSH": "WAS"}
 REQUEST_TIMEOUT_SECONDS = 30
 MAX_CONCURRENT_REQUESTS = 6
 ROOT = Path(__file__).resolve().parent
@@ -24,11 +26,46 @@ LINEUP_SLOTS = (
 )
 
 
+def request_url(path):
+    return path if path.startswith(ESPN_SCOREBOARD_URL) else f"{SLEEPER_API_URL}/{path}"
+
+
 def fetch(path):
     from urllib.request import urlopen
 
-    with urlopen(f"{SLEEPER_API_URL}/{path}", timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        return json.load(response)
+    try:
+        with urlopen(request_url(path), timeout=REQUEST_TIMEOUT_SECONDS) as response:
+            return json.load(response)
+    except (OSError, ValueError):
+        if path.startswith(ESPN_SCOREBOARD_URL):
+            return {}
+        raise
+
+
+def scoreboard_clocks(scoreboards):
+    clocks = {}
+    for scoreboard in scoreboards:
+        for event in scoreboard.get("events", []):
+            status = event.get("status") or {}
+            status_type = status.get("type") or {}
+            state = status_type.get("state")
+            finished = state == "post" and status_type.get("completed")
+            if state != "in" and not finished:
+                continue
+            competition = (event.get("competitions") or [{}])[0]
+            teams = {side["homeAway"]: side["team"]["abbreviation"]
+                     for side in competition.get("competitors", [])}
+            if not {"home", "away"} <= teams.keys():
+                continue
+            pair = tuple(NFL_TEAM_ALIASES.get(teams[side], teams[side]) for side in ("home", "away"))
+            period, clock = status.get("period"), status.get("clock")
+            if finished:
+                clocks[pair] = 0
+            elif status_type.get("name") == "STATUS_HALFTIME":
+                clocks[pair] = 0.5
+            elif isinstance(period, int) and period >= 1 and isinstance(clock, (int, float)) and 0 <= clock <= 900:
+                clocks[pair] = (max(0, 4 - period) * 900 + clock) / 3600
+    return clocks
 
 
 def score(settings, field):
@@ -319,8 +356,9 @@ def build_snapshots():
     projection_players = {week: rostered for week in range(last_week + 1, 18)}
     if not current_week_finished and last_week <= 17:
         projection_players[last_week] = rostered
-    if median_game:
-        forecast_weeks = [week for week in weeks if last_scored < week < playoff_start and week <= last_week]
+    if last_scored < last_week <= 17 or median_game:
+        forecast_weeks = [week for week in weeks if last_scored < week <= last_week
+                          and (week == last_week or (median_game and week < playoff_start))]
         if forecast_weeks:
             if not schedule:
                 schedule, = yield (schedule_path,)
@@ -333,8 +371,19 @@ def build_snapshots():
                 ]
                 starters = {player for row in matchups for player in (row["starters"] or [])}
                 games = [game for game in schedule if int(game["week"]) == week]
+                live_games = [game for game in games if game["status"] == "in_game"]
+                dates = sorted({game["date"].replace("-", "") for game in live_games if game.get("date")})
+                if dates:
+                    scoreboards = yield tuple(f"{ESPN_SCOREBOARD_URL}?dates={date}" for date in dates)
+                    clocks = scoreboard_clocks(scoreboards)
+                    for game in live_games:
+                        pair = tuple(NFL_TEAM_ALIASES.get(game[side], game[side]) for side in ("home", "away"))
+                        if pair in clocks:
+                            game["remainingFraction"] = clocks[pair]
                 if not games or len({row["roster_id"] for row in matchups}) != len(teams):
-                    raise ValueError(f"Incomplete median inputs for week {week}")
+                    if week < playoff_start:
+                        raise ValueError(f"Incomplete matchup forecast inputs for week {week}")
+                    continue
                 if any(game["status"] != "complete" for game in games):
                     projection_players[week] = rostered | (starters - {"0", None})
                 median_inputs[week] = {"matchups": matchups, "schedule": games}
@@ -392,7 +441,8 @@ def build_snapshots():
             "playoffStart": playoff_start,
             "scoring": league["scoring_settings"],
             "players": {
-                player_id: [players[player_id].get("team"), players[player_id].get("position")]
+                player_id: [players[player_id].get("team"), players[player_id].get("position"),
+                            players[player_id].get("injury_status")]
                 for roster in results["rosters"] for player_id in (roster.get("players") or [])
                 if player_id in players
             },

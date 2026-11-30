@@ -3,19 +3,117 @@ export const trialCount = 50_000;
 export const postseasonsPerTrial = 3;
 export const postseasonTrialCount = trialCount * postseasonsPerTrial;
 
-// Box–Muller transform shared by the median and season simulations.
+// Box–Muller transform for future-week team scores.
 function normalDraw() {
   const radius = Math.sqrt(-2 * Math.log(1 - Math.random()));
   return radius * Math.cos(2 * Math.PI * Math.random());
 }
 
+export const currentWeekEventPoints = [6, -2, 0.1, -0.1];
+export const currentWeekEventRates = {
+  QB:[3, 5, 400, 20],
+  RB:[3, 5, 400, 20],
+  WR:[3, 5, 400, 20],
+  TE:[3, 5, 400, 20],
+};
+
+export function currentWeekMoments(position) {
+  const rates = currentWeekEventRates[position];
+  return {
+    mean:rates.reduce((sum, rate, index) => sum + rate * currentWeekEventPoints[index], 0),
+    variance:rates.reduce((sum, rate, index) => sum + rate * currentWeekEventPoints[index] ** 2, 0),
+  };
+}
+
+function poissonMass(mean) {
+  // Start at the mode with weight 1 to avoid underflow for large means.
+  const mode = Math.floor(mean);
+  const weights = [1];
+  let weight = 1;
+  for (let count = mode; count > 0 && weight > 1e-16; count--) {
+    weight *= count / mean;
+    weights.push(weight);
+  }
+  const first = mode - weights.length + 1;
+  weights.reverse();
+  weight = 1;
+  for (let count = mode + 1; weight > 1e-16; count++) {
+    weight *= mean / count;
+    weights.push(weight);
+  }
+  return {first, weights};
+}
+
+function poissonEvent(points, mean) {
+  const {first, weights} = poissonMass(mean);
+  let mass = 0;
+  const cumulative = weights.map(weight => mass += weight);
+  return {points, first, cumulative, mass};
+}
+
+export function projectCurrentWeekPlayer(position, pregamePoints, remaining) {
+  if (remaining === 0 || pregamePoints === 0) return {mean:0, variance:0, events:[]};
+  const rates = currentWeekEventRates[position];
+  if (!rates || !Number.isFinite(pregamePoints) || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) {
+    throw Error('A usable position, pregame projection, and game clock are required.');
+  }
+  const {mean, variance} = currentWeekMoments(position);
+  const k = pregamePoints / mean;
+  if (!Number.isFinite(k) || k < 0) throw Error(`The event rates cannot match a ${pregamePoints}-point projection for ${position}.`);
+  const means = rates.map(rate => rate * k * remaining);
+  return {
+    mean:pregamePoints * remaining,
+    variance:variance * k * remaining,
+    events:means.flatMap((mean, index) => mean > 0 ? [poissonEvent(currentWeekEventPoints[index], mean)] : []),
+  };
+}
+
+export function sampleCurrentWeekScore({fixed, events}) {
+  let score = fixed;
+  for (const {points, first, cumulative, mass} of events) {
+    const target = Math.random() * mass;
+    let low = 0, high = cumulative.length - 1;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (target < cumulative[middle]) high = middle;
+      else low = middle + 1;
+    }
+    score += points * (first + low);
+  }
+  return Math.round(score * 100);
+}
+
+export function currentWeekDistribution(position, rateTime) {
+  // Convolve the four probability masses on an integer grid of tenths of a point.
+  let firstScore = 0;
+  let probabilities = Float64Array.of(1);
+  const events = currentWeekEventPoints.map((points, index) => ({
+    step:Math.round(points * 10), rate:currentWeekEventRates[position][index],
+  })).sort((a, b) => Math.abs(a.step) - Math.abs(b.step));
+  for (const {step, rate} of events) {
+    const {first, weights} = poissonMass(rate * rateTime);
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    const offset = Math.min(0, step * (weights.length - 1));
+    firstScore += first * step + offset;
+    const next = new Float64Array(probabilities.length + Math.abs(step) * (weights.length - 1));
+    weights.forEach((weight, count) => {
+      const shift = count * step - offset;
+      const probability = weight / total;
+      for (let score = 0; score < probabilities.length; score++) {
+        next[score + shift] += probabilities[score] * probability;
+      }
+    });
+    probabilities = next;
+  }
+  return {firstScore, probabilities};
+}
+
 export function sampleMedian(lineups) {
   const results = new Map(lineups.map(team => [team.id, {score:0, median:0, win:0}]));
-  const trials = lineups.some(team => team.players.length) ? medianTrialCount : 1;
+  const trials = lineups.some(team => team.events.length) ? medianTrialCount : 1;
   for (let trial = 0; trial < trials; trial++) {
     const scores = lineups.map(team => {
-      const score = team.players.reduce((total, player) => total + player.mean + player.sd * normalDraw(), team.fixed);
-      return {id:team.id, score:Math.round(score * 100)};
+      return {id:team.id, score:sampleCurrentWeekScore(team)};
     }).sort((a,b) => a.score - b.score);
     const middle = scores.length / 2;
     // Excluding one team leaves one of the two middle scores as the median.
@@ -65,7 +163,7 @@ function bracketFinish(seeds, winner, loserAdvances, draftOrder = false) {
     : [finalWinner, finalLoser, thirdGameWinner, thirdGameLoser, fifthGameWinner, fifthGameLoser];
 }
 
-export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, medianGame, deviation, draftOrder}) {
+export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, currentWeekPlayoff, medianGame, deviation, draftOrder}) {
   const counts = new Map(leagueTeams.map(team => [team.id, {
     id:team.id, champion:0, bye:0, qualified:0, winRate:0,
     finishes:Array(leagueTeams.length).fill(0), postseasonFinishes:Array(leagueTeams.length).fill(0),
@@ -76,6 +174,7 @@ export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, medianGa
   function draw(mean) {
     return Math.max(0, Math.round((mean + normalDraw() * k * mean) * 100));
   }
+  const drawTeam = team => team.fixed ?? (team.currentWeek ? sampleCurrentWeekScore(team.currentWeek) : draw(team.mean));
 
   for (let trial = 0; trial < trialCount; trial++) {
     const standings = new Map(leagueTeams.map(team => [team.id, {
@@ -88,7 +187,7 @@ export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, medianGa
       const scores = [];
       for (const [home, away] of week) {
         const a = standings.get(home.id), b = standings.get(away.id);
-        const x = home.fixed ?? draw(home.mean), y = away.fixed ?? draw(away.mean);
+        const x = drawTeam(home), y = drawTeam(away);
         a.effectiveWins += x === y ? .5 : Number(x > y);
         b.effectiveWins += x === y ? .5 : Number(y > x);
         a.pf += x;
@@ -121,7 +220,12 @@ export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, medianGa
     });
     const winner = (a, b, round) => {
       const means = playoffMeans[round];
-      const difference = draw(means.get(ranked[a].id)) - draw(means.get(ranked[b].id));
+      const score = seed => {
+        const id = ranked[seed].id;
+        const lineup = round === 0 ? currentWeekPlayoff?.get(id) : null;
+        return lineup ? sampleCurrentWeekScore(lineup) : draw(means.get(id));
+      };
+      const difference = score(a) - score(b);
       return difference === 0 ? Math.min(a,b) : difference > 0 ? a : b;
     };
     // Reuse the regular-season seeds for independent bracket simulations.
