@@ -394,19 +394,23 @@ def build_snapshots():
                     and (week < last_week or (week == last_week and current_week_finished))}
     historical_players = {week: {pid for row in results[week] for pid in (row.get("starters") or [])
                                   if pid and pid != "0"} for week in played_weeks}
-    for week in sorted(projection_players.keys() | historical_players.keys()):
-        player_ids = projection_players.get(week, set()) | historical_players.get(week, set())
-        if not player_ids:
-            continue
-        rows, = yield (f"projections/nfl/{season}/{week}?season_type=regular",)
-        projection_weeks[week] = [
-            {key: row.get(key) for key in (
-                "player_id", "company", "category", "game_id", "last_modified", "stats",
-            )} | {"player": {"position": (row.get("player") or {}).get("position")}}
-            for row in rows if row.get("company") == "rotowire" and row.get("player_id") in player_ids
-        ]
-        if not projection_weeks[week] and week in projection_players:
-            raise ValueError(f"Missing RotoWire projections for week {week}")
+    for first in range(1, 19, MAX_CONCURRENT_REQUESTS):
+        batch = range(first, min(first + MAX_CONCURRENT_REQUESTS, 19))
+        responses = yield tuple(f"projections/nfl/{season}/{week}?season_type=regular" for week in batch)
+        for week, rows in zip(batch, responses, strict=True):
+            player_ids = projection_players.get(week, set()) | historical_players.get(week, set())
+            if week == 18:
+                player_ids |= rostered
+            if not player_ids:
+                continue
+            projection_weeks[week] = [
+                {key: row.get(key) for key in (
+                    "player_id", "company", "category", "game_id", "last_modified", "stats",
+                )} | {"player": {"position": (row.get("player") or {}).get("position")}}
+                for row in rows if row.get("company") == "rotowire" and row.get("player_id") in player_ids
+            ]
+            if not projection_weeks[week] and week in projection_players:
+                raise ValueError(f"Missing RotoWire projections for week {week}")
 
     slot_names = {"FLEX": "WRT", "SUPER_FLEX": "WRTQ"}
     actual_slots = [slot_names.get(slot, slot) for slot in league["roster_positions"] if slot != "BN"]
