@@ -32,9 +32,10 @@
     .pick-range-tick::before { content:''; position:absolute; bottom:1.1rem; left:50%; height:.45rem; border-left:1px solid #65716b; }
     .pick-range { position:absolute; inset-inline:0; top:calc(var(--lane) * 12px + 5px); color:#a0aaa4; }
     .pick-range-owned { color:#d6f886; }
-    .pick-range-bar { position:absolute; border-top:1px solid currentColor; }
-    .pick-range-bar::before, .pick-range-bar::after { content:''; position:absolute; top:-3px; height:5px; border-left:1px solid currentColor; }
-    .pick-range-bar::after { right:0; }
+    .pick-range-bar { position:absolute; top:-1.5px; border-top:3px solid currentColor; }
+    .pick-range-bar::before, .pick-range-bar::after { content:''; position:absolute; top:-5px; height:7px; border-left:3px solid currentColor; }
+    .pick-range-bar::before { left:-1.5px; }
+    .pick-range-bar::after { right:-1.5px; }
     .pick-range-dot { position:absolute; width:8px; height:8px; border-radius:50%; background:currentColor; transform:translate(-50%,-50%); }
     .pick-range-dot:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
     table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
@@ -46,20 +47,13 @@
     .team:hover { text-decoration:underline; }
     .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); gap:12px; }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:15px; }
-    .playoff-controls { display:grid; gap:8px; width:fit-content; max-width:100%; margin-bottom:10px; }
-    .playoff-controls button { justify-self:start; margin-top:4px; }
-    .playoff-run { display:flex; align-items:center; gap:calc(10px + 3mm); }
+    .playoff-run { margin-bottom:10px; display:flex; align-items:center; gap:calc(10px + 3mm); }
     .simulation-spinner { width:1rem; height:1rem; border:2px solid var(--line); border-top-color:var(--lime); border-radius:50%; animation:simulation-spin .7s linear infinite; }
     @keyframes simulation-spin { to { transform:rotate(1turn); } }
     @media (prefers-reduced-motion:reduce) { .simulation-spinner { animation:none; } }
-    .deviation-control { display:flex; align-items:center; gap:9px; }
-    .deviation-control input { flex:1; min-width:0; margin:0; }
-    .score-overrides { margin-bottom:10px; }
-    .score-overrides summary { cursor:pointer; font-weight:700; }
-    .score-overrides section { margin-top:14px; }
-    .override-team { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 0; color:inherit; }
-    .override-team input { width:6.5em; flex:none; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
-    .override-final { color:#fff; font-weight:700; }
+    .settings-cards { width:min(100%, 17rem); }
+    .range-control { display:flex; align-items:center; gap:9px; }
+    .range-control input { flex:1; min-width:0; margin:0; }
     .result { display:flex; justify-content:space-between; gap:12px; padding:6px 0; }
     .result + .result { border-top:1px solid var(--line); }
     .result:first-child:not(:only-child) > * { transform:translateY(-1mm); }
@@ -70,6 +64,33 @@
     .matchup-badge.median-badge { grid-column:2; }
     .matchup-points { grid-area:1 / 3; text-align:right; white-space:nowrap; }
     .matchup-score.projected-score { grid-template-columns:repeat(2, 1.5rem) 7ch; color:var(--muted); }
+    .current-matchups { grid-template-columns:repeat(auto-fit,minmax(min(100%,344px),1fr)); }
+    .matchup-projected-median { margin:20px 0 0; font-size:1.3rem; }
+    .matchup-projected-median strong { margin-left:.35em; color:#f2f6ed; font-variant-numeric:tabular-nums; }
+    .current-matchup-teams { display:grid; grid-template-columns:minmax(0,1fr) 1px minmax(0,1fr); }
+    .current-matchup-teams::after { content:''; grid-area:1 / 2; background:var(--line); }
+    .current-matchup-team { grid-area:1 / 1; display:grid; grid-template-columns:minmax(0,1fr) auto;
+      align-items:center; gap:8px; padding-right:10px; }
+    .current-matchup-team:nth-child(2) { grid-column:3; }
+    .current-matchup-team .team { justify-self:start; font-size:1rem; line-height:1.25; overflow-wrap:anywhere; }
+    .current-matchup-team:nth-child(2) { grid-template-columns:auto minmax(0,1fr); padding:0 0 0 10px; }
+    .current-matchup-team:nth-child(2) .team { grid-area:1 / 2; justify-self:end; text-align:right; }
+    .current-matchup-scores { display:grid; gap:2px; text-align:right; white-space:nowrap; }
+    .current-matchup-team:nth-child(2) .current-matchup-scores { grid-area:1 / 1; text-align:left; }
+    .current-matchup-score { font-size:1.3rem; line-height:1.2; color:var(--muted); font-variant-numeric:tabular-nums; }
+    .current-matchup-score.is-final { color:#fff; }
+    .current-matchup-projection { color:var(--muted); font-size:.74rem; font-variant-numeric:tabular-nums; }
+    .matchup-probabilities { margin-top:14px; display:grid; gap:5px; }
+    .matchup-probability { display:grid; grid-template-columns:6ch minmax(0,1fr) 6ch; column-gap:7px;
+      align-items:center; color:#e1eae3; font-size:.76rem; font-variant-numeric:tabular-nums; }
+    .matchup-probability > :last-child { text-align:right; }
+    .probability-bars { display:flex; gap:6px; }
+    .probability-track { flex:1; height:7px; border-radius:999px; overflow:hidden; background:#33453d; }
+    .win-track { --left:#7ea6a6; --right:#b9db81;
+      background:linear-gradient(to right,var(--left) var(--fill),var(--right) var(--fill)); }
+    .win-track.favorite-left { --left:#b9db81; --right:#7ea6a6; }
+    .median-track::before { content:''; display:block; width:var(--fill); height:100%; background:#d4b465; }
+    .median-track:last-child::before { margin-left:auto; }
     .assets { display:grid; grid-template-columns:minmax(0, 3fr) minmax(0, 2fr); gap:18px; }
     @media (max-width:760px) { .assets { grid-template-columns:minmax(0, 1fr); } }
     .stack { display:grid; gap:12px; align-content:start; min-width:0; }
@@ -128,3 +149,8 @@
     .draft-scroll { mask-image:linear-gradient(to right, var(--fade-left, black), black var(--start, 0px),
       black var(--end, 100%), var(--fade-right, black)); }
     footer { margin-top:24px; font-size:.82rem; color:var(--muted); }
+
+    .bracket-diagram { margin:12px 0 18px; max-width:900px; }
+    .bracket-scroll { overflow-x:auto; border:1px solid var(--line); border-radius:14px; }
+    .bracket-scroll img { display:block; width:100%; min-width:690px; height:auto; }
+    .bracket-diagram figcaption { margin:8px 2px 0; color:var(--muted); font-size:.92rem; }

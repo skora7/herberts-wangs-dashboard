@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:ev="http://www.w3.org/2001/xml-events" xmlns:xlink="http://www.w3.org/1999/xlink" baseProfile="full" height="320" version="1.1" viewBox="0 0 900 320" width="900">
+  <title>Toilet Bowl bracket</title>
+  <defs/>
+  <rect fill="#101b18" height="320" rx="14" stroke="none" width="900" x="0" y="0"/>
+  <text fill="#a6d7ff" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" x="26" y="32">WEEK 15</text>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="25" font-weight="600" x="26" y="60">Quarterfinals</text>
+  <text fill="#a6d7ff" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" x="345" y="32">WEEK 16</text>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="25" font-weight="600" x="345" y="60">Semifinals</text>
+  <text fill="#a6d7ff" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700" x="651" y="32">WEEK 17</text>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="25" font-weight="600" x="651" y="60">Final</text>
+  <polyline fill="none" points="247,110 263,110 263,150 247,150" stroke="#82998a" stroke-linejoin="round" stroke-width="2"/>
+  <polyline fill="none" points="263,130 278,130" stroke="#82998a" stroke-linejoin="round" stroke-width="2"/>
+  <circle cx="278" cy="130" fill="#a6bba9" r="3"/>
+  <polyline fill="none" points="247,229 263,229 263,269 247,269" stroke="#82998a" stroke-linejoin="round" stroke-width="2"/>
+  <polyline fill="none" points="263,249 278,249" stroke="#82998a" stroke-linejoin="round" stroke-width="2"/>
+  <circle cx="278" cy="249" fill="#a6bba9" r="3"/>
+  <polyline fill="none" points="565,130 603,130 603,190 651,190" stroke="#a6d7ff" stroke-linejoin="round" stroke-width="2"/>
+  <polyline fill="none" points="565,249 603,249 603,190" stroke="#a6d7ff" stroke-linejoin="round" stroke-width="2"/>
+  <rect fill="#1d2c26" height="82" rx="9" stroke="#486050" width="222" x="26" y="89"/>
+  <polyline fill="none" points="38,130 236,130" stroke="#4a5e51" stroke-linejoin="round" stroke-width="2"/>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="41" y="117">7 seed</text>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="41" y="158">10 seed</text>
+  <rect fill="#1d2c26" height="82" rx="9" stroke="#486050" width="222" x="26" y="208"/>
+  <polyline fill="none" points="38,249 236,249" stroke="#4a5e51" stroke-linejoin="round" stroke-width="2"/>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="41" y="236">8 seed</text>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="41" y="277">9 seed</text>
+  <rect fill="#1d2c26" height="82" rx="9" stroke="#486050" width="222" x="345" y="89"/>
+  <polyline fill="none" points="357,130 555,130" stroke="#4a5e51" stroke-linejoin="round" stroke-width="2"/>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="360" y="117">12 seed</text>
+  <text fill="#a6d7ff" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="360" y="158">Higher-Seed QF Loser</text>
+  <rect fill="#1d2c26" height="82" rx="9" stroke="#486050" width="222" x="345" y="208"/>
+  <polyline fill="none" points="357,249 555,249" stroke="#4a5e51" stroke-linejoin="round" stroke-width="2"/>
+  <text fill="#f1f6f0" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="360" y="236">11 seed</text>
+  <text fill="#a6d7ff" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="600" x="360" y="277">Lower-Seed QF Loser</text>
+  <rect fill="#1e3141" height="50" rx="9" stroke="#a6d7ff" width="222" x="651" y="165"/>
+  <text fill="#a6d7ff" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="600" text-anchor="middle" x="762" y="197">Toilet Bowl</text>
+</svg>

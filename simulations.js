@@ -1,4 +1,4 @@
-export const medianTrialCount = 10_000;
+const matchupTrialCount = 50_001;
 export const trialCount = 50_000;
 export const postseasonsPerTrial = 3;
 export const postseasonTrialCount = trialCount * postseasonsPerTrial;
@@ -108,71 +108,99 @@ export function currentWeekDistribution(position, rateTime) {
   return {firstScore, probabilities};
 }
 
-export function sampleMedian(lineups) {
-  const results = new Map(lineups.map(team => [team.id, {score:0, median:0, win:0}]));
-  const trials = lineups.some(team => team.events.length) ? medianTrialCount : 1;
+export function sampleMatchups(lineups, pairs) {
+  const teamIndex = new Map(lineups.map((team, index) => [team.id, index]));
+  const matchups = pairs.map(([left, right]) => ({left:teamIndex.get(left), right:teamIndex.get(right), wins:0}));
+  const results = new Map(lineups.map(team => [team.id, {score:0, medianWins:0}]));
+  const trials = matchupTrialCount;
+  let medianTotal = 0;
   for (let trial = 0; trial < trials; trial++) {
-    const scores = lineups.map(team => {
-      return {id:team.id, score:sampleCurrentWeekScore(team)};
-    }).sort((a,b) => a.score - b.score);
+    const scores = lineups.map(team => ({id:team.id, score:sampleCurrentWeekScore(team)}));
+    for (const matchup of matchups) {
+      const left = scores[matchup.left].score;
+      const right = scores[matchup.right].score;
+      // Each trial counts one head-to-head winner, including tied draws.
+      matchup.wins += Number(left === right ? Math.random() < .5 : left > right);
+    }
+    scores.sort((a,b) => a.score - b.score);
     const middle = scores.length / 2;
+    medianTotal += (scores[middle - 1].score + scores[middle].score) / 2;
     // Excluding one team leaves one of the two middle scores as the median.
     scores.forEach(({id, score}, index) => {
       const otherMedian = scores[index < middle ? middle : middle - 1].score;
       const result = results.get(id);
       result.score += score;
-      result.median += otherMedian;
-      result.win += score === otherMedian ? .5 : Number(score > otherMedian);
+      result.medianWins += score === otherMedian ? .5 : Number(score > otherMedian);
     });
   }
   for (const result of results.values()) {
     result.score /= 100 * trials;
-    result.median /= 100 * trials;
-    result.win /= trials;
+    result.medianWins /= trials;
   }
-  return {teams:results};
+  const winProbabilities = new Map(matchups.map(({left, wins}) => [lineups[left].id, wins / trials]));
+  return {teams:results, winProbabilities, projectedMedian:medianTotal / (100 * trials)};
 }
 
-function bracketFinish(seeds, winner, loserAdvances, draftOrder = false) {
+// Seed indices follow regular-season order (zero is the No. 1 seed).
+const championshipSeeds = [0, 1, 2, 3, 4, 5];
+const toiletBowlSeeds = [11, 10, 9, 8, 7, 6];
+
+function reseed(method, fixedOpponent, alternative, round, projection, loserAdvances) {
+  if (method === 'none') return fixedOpponent;
+  if (method === 'projection') {
+    const difference = projection(fixedOpponent, round) - projection(alternative, round);
+    if (difference !== 0) return difference < 0 ? fixedOpponent : alternative;
+  }
+  return loserAdvances ? Math.min(fixedOpponent, alternative) : Math.max(fixedOpponent, alternative);
+}
+
+function playBracket(seeds, winner, method, projection, loserAdvances = false) {
   const [bye1, bye2, seed3, seed4, seed5, seed6] = seeds;
   const advancing = (a, b, round) => {
     const winningSeed = winner(a, b, round);
     return loserAdvances ? a + b - winningSeed : winningSeed;
   };
-  const advance36 = advancing(seed3, seed6, 0);
-  const advance45 = advancing(seed4, seed5, 0);
-  const exit36 = seed3 + seed6 - advance36;
-  const exit45 = seed4 + seed5 - advance45;
-  const finalist1 = advancing(bye1, advance45, 1);
-  const finalist2 = advancing(bye2, advance36, 1);
-  const exitSemi1 = bye1 + advance45 - finalist1;
-  const exitSemi2 = bye2 + advance36 - finalist2;
+  const opponent3 = reseed(method, seed6, seed5, 0, projection, loserAdvances);
+  const opponent4 = seed5 + seed6 - opponent3;
+  const advance3 = advancing(seed3, opponent3, 0);
+  const advance4 = advancing(seed4, opponent4, 0);
+  const opponent1 = reseed(method, advance4, advance3, 1, projection, loserAdvances);
+  const opponent2 = advance3 + advance4 - opponent1;
+  const finalist1 = advancing(bye1, opponent1, 1);
+  const finalist2 = advancing(bye2, opponent2, 1);
   const finalWinner = winner(finalist1, finalist2, 2);
-  if (draftOrder) {
-    return [finalWinner, finalist1 + finalist2 - finalWinner,
-      Math.min(exitSemi1, exitSemi2), Math.max(exitSemi1, exitSemi2),
-      Math.min(exit36, exit45), Math.max(exit36, exit45)];
-  }
-  const thirdGameWinner = winner(exitSemi1, exitSemi2, 2);
-  const fifthGameWinner = winner(exit36, exit45, 1);
-  const finalLoser = finalist1 + finalist2 - finalWinner;
-  const thirdGameLoser = exitSemi1 + exitSemi2 - thirdGameWinner;
-  const fifthGameLoser = exit36 + exit45 - fifthGameWinner;
-  return loserAdvances
-    ? [fifthGameWinner, fifthGameLoser, thirdGameWinner, thirdGameLoser, finalWinner, finalLoser]
-    : [finalWinner, finalLoser, thirdGameWinner, thirdGameLoser, fifthGameWinner, fifthGameLoser];
+  return {
+    final: [finalWinner, finalist1 + finalist2 - finalWinner],
+    semiExits: [bye1 + opponent1 - finalist1, bye2 + opponent2 - finalist2],
+    quarterExits: [seed3 + opponent3 - advance3, seed4 + opponent4 - advance4],
+  };
 }
 
-export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, currentWeekPlayoff, medianGame, deviation, draftOrder}) {
+function draftFinish({final, semiExits, quarterExits}) {
+  const bySeed = (a, b) => a - b;
+  return final.concat(semiExits.sort(bySeed), quarterExits.sort(bySeed), [6, 7, 8, 9, 10, 11]).reverse();
+}
+
+function postseasonFinish({final, semiExits, quarterExits}, winner, loserAdvances = false) {
+  const placement = ([a, b], round) => {
+    const first = winner(a, b, round);
+    return [first, a + b - first];
+  };
+  const semiPlaces = placement(semiExits, 2);
+  const quarterPlaces = placement(quarterExits, 1);
+  return loserAdvances ? quarterPlaces.concat(semiPlaces, final) : final.concat(semiPlaces, quarterPlaces);
+}
+
+export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, pairingMeans = playoffMeans,
+  currentWeekPlayoff, medianGame, varianceMultiplier, draftOrder, championshipReseeding = 'projection'}) {
   const counts = new Map(leagueTeams.map(team => [team.id, {
     id:team.id, champion:0, bye:0, qualified:0, winRate:0,
     finishes:Array(leagueTeams.length).fill(0), postseasonFinishes:Array(leagueTeams.length).fill(0),
   }]));
-  const k = deviation / 100;
   const remainingGames = weeklyGames.length * (medianGame ? 2 : 1);
   const cutoffs = {playoff:0, bye:0};
   function draw(mean) {
-    return Math.max(0, Math.round((mean + normalDraw() * k * mean) * 100));
+    return Math.max(0, Math.round((mean + normalDraw() * Math.sqrt(varianceMultiplier * Math.max(0, mean))) * 100));
   }
   const drawTeam = team => team.fixed ?? (team.currentWeek ? sampleCurrentWeekScore(team.currentWeek) : draw(team.mean));
 
@@ -228,23 +256,23 @@ export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, currentW
       const difference = score(a) - score(b);
       return difference === 0 ? Math.min(a,b) : difference > 0 ? a : b;
     };
-    // Reuse the regular-season seeds for independent bracket simulations.
+    const projection = (seed, round) => pairingMeans[round].get(ranked[seed].id);
     for (let postseasonTrial = 0; postseasonTrial < postseasonsPerTrial; postseasonTrial++) {
-      const topFinish = bracketFinish([0, 1, 2, 3, 4, 5], winner, false, draftOrder);
+      const top = playBracket(championshipSeeds, winner, championshipReseeding, projection);
+      let finish;
       if (draftOrder) {
-        topFinish.concat([6, 7, 8, 9, 10, 11]).forEach((seed, position) => {
-          counts.get(ranked[seed].id).postseasonFinishes[ranked.length - 1 - position]++;
-        });
-        continue;
+        finish = draftFinish(top);
+      } else {
+        const bottom = playBracket(toiletBowlSeeds, winner, 'seed', projection, true);
+        finish = postseasonFinish(top, winner).concat(postseasonFinish(bottom, winner, true));
+        counts.get(ranked[top.final[0]].id).champion++;
       }
-      const bottomFinish = bracketFinish([11, 10, 9, 8, 7, 6], winner, true);
-      counts.get(ranked[topFinish[0]].id).champion++;
-      topFinish.concat(bottomFinish).forEach((seed, position) => {
+      finish.forEach((seed, position) => {
         counts.get(ranked[seed].id).postseasonFinishes[position]++;
       });
     }
   }
   const {wins, losses, ties} = leagueTeams[0];
   const games = wins + losses + ties + remainingGames;
-  return {counts, cutoffs, games, deviationPercent:deviation};
+  return {counts, cutoffs, games, varianceMultiplier};
 }

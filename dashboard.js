@@ -1,12 +1,26 @@
 import {
   currentWeekDistribution, currentWeekEventPoints, currentWeekEventRates, currentWeekMoments,
-  medianTrialCount, postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, sampleMedian, simulateSeason, trialCount,
-} from './simulations.js';
+  postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, sampleMatchups, simulateSeason, trialCount,
+} from './simulations.js?v=projected-median';
 
 const sessionSnapshotKey = 'dashboard-builder-snapshots-v1';
 const lastRegularSeasonWeek = 14;
 const lineupSlotLabels = ['QB', 'RB1', 'RB2', 'WR1', 'WR2', 'TE', 'FLEX1', 'FLEX2', 'SUPERFLEX'];
-const defaultDeviationPercent = 20;
+const varianceStorageKey = 'dynasty-future-week-variance';
+let varianceMultiplier = 5;
+const reseedingOptions = [
+  ['none', 'No reseeding'],
+  ['seed', 'Reseed by standings'],
+  ['projection', 'Reseed by weekly projection'],
+];
+const reseedingStorageKey = 'dynasty-championship-reseeding';
+let championshipReseeding = 'projection';
+try {
+  const storedMultiplier = localStorage.getItem(varianceStorageKey);
+  if (storedMultiplier !== null && /^(?:[0-9]|10)$/.test(storedMultiplier)) varianceMultiplier = Number(storedMultiplier);
+  const saved = localStorage.getItem(reseedingStorageKey);
+  if (reseedingOptions.some(([value]) => value === saved)) championshipReseeding = saved;
+} catch { /* Use the in-memory setting when browser storage is unavailable. */ }
 const projectionExamplePosition = 'QB';
 let dashboardEvents;
 
@@ -63,8 +77,8 @@ function startDashboard(snapshots, initialView) {
   const teamSections = ['Assets', 'Stats', 'Lineups'];
   const teamOptions = [...teams.values()].sort((a,b) => a.name.localeCompare(b.name)).map(team => [team.id, team.name]);
   const state = {
-    view, sort:'record', direction:-1, week:selectedWeek, isolate:teamOptions[0]?.[0],
-    team:data.teams[0]?.id, teamSection:'Assets', lineupWeek:selectedWeek, pickCoverage:80, remainingProjection:1,
+    view, sort:'record', direction:-1, week:selectedWeek,
+    team:data.teams[0]?.id, teamSection:'Assets', lineupWeek:selectedWeek, pickCoverage:60, remainingProjection:1,
   };
   document.title = `${data.name} · Dynasty Dashboard`;
   document.querySelector('#league').textContent = data.name;
@@ -128,21 +142,65 @@ function startDashboard(snapshots, initialView) {
       id && id !== '0' && completedNflTeams.has(data.medianModel.players[id]?.[0])))
     .map(matchup => matchup.roster_id));
   const scoreFinalized = (week, id) => week <= data.medianModel.lastScored ||
-    (week === currentWeek && (data.currentWeekFinished || finalizedTeams.has(id)));
+    (week === currentWeek && (data.currentWeekFinished || finalizedTeams.has(id) ||
+      currentWeekForecast?.byTeam.get(id)?.finalized));
+
+  let matchupResults;
+  let matchupLoading = false;
+  let matchupError;
+
+  function probabilityRow(label, left, right, bars, card) {
+    return `<div class="matchup-probability" role="group" aria-label="${label}">
+      <span aria-label="${html(name(card[0].id))}: ${left}%">${left}%</span>
+      <div class="probability-bars" aria-hidden="true">${bars}</div>
+      <span aria-label="${html(name(card[1].id))}: ${right}%">${right}%</span></div>`;
+  }
+
+  function currentMatchupCard(game) {
+    const matchFinal = game.length === 2 && game.every(({id}) => scoreFinalized(currentWeek, id));
+    const percent = value => points(value, matchFinal && (value === 0 || value === 100) ? 0 : 1);
+    const scores = game.map(row => {
+      const finalized = scoreFinalized(currentWeek, row.id);
+      const projection = finalized ? row.points : matchupResults?.teams.get(row.id)?.score ??
+        currentWeekForecast?.byTeam.get(row.id)?.mean ?? projectedLineupTotal(currentWeek, row.id);
+      return `<div class="current-matchup-team">${teamButton(row.id)}
+        <div class="current-matchup-scores">
+          <strong class="current-matchup-score${finalized ? ' is-final' : ''}" title="${finalized ? 'Final score' : 'Current score'}">${points(row.points, 1)}</strong>
+          <span class="current-matchup-projection" title="Projected final score">${projection == null ? points(null) : `~${points(projection, 1)}`}</span>
+        </div></div>`;
+    });
+    const win = matchupResults?.winProbabilities.get(game[0]?.id);
+    const leftWinTenths = Math.round(win * 1000);
+    const winRow = win == null ? '' : probabilityRow('Win probability', percent(leftWinTenths / 10), percent((1000 - leftWinTenths) / 10),
+      `<span class="probability-track win-track${win > .5 ? ' favorite-left' : ''}" style="--fill:${win * 100}%"></span>`, game);
+    const showMedian = matchupResults && data.playoffModel.medianGame && currentWeek < data.medianModel.playoffStart && game.length === 2;
+    const median = showMedian ? game.map(({id}) => matchupResults.teams.get(id).medianWins) : [];
+    const medianRow = showMedian ? probabilityRow('Median probability', percent(median[0] * 100), percent(median[1] * 100), median.map(value =>
+      `<span class="probability-track median-track" style="--fill:${value * 100}%"></span>`).join(''), game) : '';
+    return `<article class="card"><div class="current-matchup-teams">${scores.join('')}</div>
+      ${winRow || medianRow ? `<div class="matchup-probabilities">${winRow}${medianRow}</div>` : ''}</article>`;
+  }
 
   function matchups() {
     const {week} = state;
     const future = week > currentWeek;
     const scheduled = data.playoffModel.schedule[week - data.medianModel.lastScored - 1];
     const games = data.weeks[week] ?? scheduled?.map(game => game.map(id => ({id, points:0}))) ?? [];
-    const finalized = week <= data.medianModel.lastScored || (week === currentWeek && data.currentWeekFinished);
+    const current = week === currentWeek;
+    const heading = `<div class="heading"><div><h2>Matchups</h2><p>Browse weekly scores by team.</p></div>
+      <div class="filters">${select('Week','week', matchupWeeks.map(week => [week, `Week ${week}`]), state.week)}
+      ${current && games.length ? `<button data-run-matchups ${matchupLoading ? 'disabled' : ''}>${matchupLoading ? 'Simulating…' : 'Run Monte Carlo'}</button>` : ''}</div></div>`;
+    const empty = '<p>No matchups available for this selection.</p>';
+    if (current) return `${heading}${matchupError ? `<p role="status">${html(matchupError)}</p>` : ''}
+      ${games.length ? `<div class="cards current-matchups">${games.map(currentMatchupCard).join('')}</div>` : empty}
+      ${matchupResults ? `<p class="matchup-projected-median">Projected median <strong>${points(matchupResults.projectedMedian, 1)}</strong></p>` : ''}`;
+    const finalized = week <= data.medianModel.lastScored;
     const scores = games.flat().map(row => row.points).sort((a, b) => a - b);
     const middle = (scores.length - 1) / 2;
     const median = finalized && data.playoffModel.medianGame && week < data.medianModel.playoffStart &&
       scores.length > 0 && scores.length === teams.size && scores.every(Number.isFinite)
       ? (scores[Math.floor(middle)] + scores[Math.ceil(middle)]) / 2 : null;
-    return `<div class="heading"><div><h2>Matchups</h2><p>Browse weekly scores by team.</p></div>
-      <div class="filters">${select('Week','week', matchupWeeks.map(week => [week, `Week ${week}`]), state.week)}</div></div>
+    return `${heading}
       ${games.length ? `<div class="cards">${games.map(game => `<article class="card">${game.map(row => {
         const opponent = game.length === 2 ? game.find(other => other.id !== row.id) : null;
         const headToHeadWin = finalized && Number.isFinite(row.points) &&
@@ -151,38 +209,12 @@ function startDashboard(snapshots, initialView) {
         const medianBadge = median !== null && row.points > median
           ? '<span class="matchup-badge median-badge" role="img" aria-label="Median win" title="Median win">M</span>' : '';
         const total = future ? projectedLineupTotal(week, row.id) : null;
-        const provisional = week === currentWeek && !scoreFinalized(week, row.id);
         const score = future
           ? `<span class="matchup-points" title="${total == null ? 'Projection unavailable' : 'Projected score'}">${total == null ? points(null) : `~${points(total)}`}</span>`
-          : provisional
-          ? `<span class="matchup-points" title="Points from completed games so far">${points(row.points)}</span>`
           : `<strong class="matchup-points">${points(row.points)}</strong>`;
-        return `<div class="result">${teamButton(row.id)}<div class="matchup-score${future || provisional ? ' projected-score' : ''}">${trophy}${medianBadge}${score}</div></div>`;
+        return `<div class="result">${teamButton(row.id)}<div class="matchup-score${future ? ' projected-score' : ''}">${trophy}${medianBadge}${score}</div></div>`;
       }).join('')}</article>`).join('')}</div>`
-        : '<p>No matchups available for this selection.</p>'}${medianPanel()}`;
-  }
-
-  const medianForecasts = new Map();
-
-  function medianPanel() {
-    const model = data.medianModel;
-    if (!model || state.week > currentWeek || state.week >= model.playoffStart || !data.playoffModel.medianGame) return '';
-    const forecast = medianForecasts.get(state.week);
-    const isolated = forecast?.results?.teams.get(Number(state.isolate));
-    const metrics = isolated ? [
-      [forecast.final ? 'Final 11-team median' : 'Projected 11-team median', points(isolated.median)],
-      [forecast.final ? 'Final team score' : 'Projected team score', points(isolated.score)],
-      ['Chance to beat median', `${points(isolated.win * 100, 1)}%`],
-    ] : [];
-    return `<section class="analytics"><div class="heading"><div><h3>Median</h3>
-      <p>Forecasts keep points already scored and simulate the remaining NFL game time. Players marked Out keep their current score.</p></div>
-      <div class="filters">${select('Isolate a team', 'isolate', teamOptions, state.isolate)}
-      <button data-run-median ${forecast?.loading ? 'disabled' : ''}>${forecast?.loading ? 'Loading…' : 'Run Monte Carlo'}</button></div></div>
-      ${forecast?.message ? `<p role="status">${html(forecast.message)}</p>` : ''}
-      ${metrics.length ? `<dl class="metrics">${metrics.map(([label, value]) =>
-        `<div class="card"><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>` : ''}
-      <p>Forecasts use ${medianTrialCount.toLocaleString()} Monte Carlo trials with independent player scores.
-      Ties count as half a win. Finished scores are evaluated directly.</p></section>`;
+        : empty}`;
   }
 
   function matchupForecast(week) {
@@ -209,8 +241,9 @@ function startDashboard(snapshots, initialView) {
       }
       lineups = matchups.filter(row => row.matchup_id != null).map(row => {
         const fixed = row.custom_points ?? row.points;
-        const team = {id:row.roster_id, fixed, mean:fixed, events:[]};
-        if (row.custom_points != null || final) return team;
+        const finalized = row.custom_points != null || final;
+        const team = {id:row.roster_id, fixed, mean:fixed, events:[], finalized};
+        if (finalized) return team;
         const savedLineup = lineupWeeks?.[week]?.teams?.[row.roster_id];
         if (!savedLineup?.length) throw Error(`Saved lineup unavailable for ${name(team.id)}.`);
         for (const {playerId: id, pregamePoints} of savedLineup) {
@@ -248,11 +281,13 @@ function startDashboard(snapshots, initialView) {
     }
   }
 
-  function loadMedian(week) {
-    if (week === currentWeek && currentWeekForecastError) throw Error(currentWeekForecastError);
-    const {lineups, final} = (week === currentWeek && currentWeekForecast) || matchupForecast(week);
+  function runMatchupForecast() {
+    if (currentWeekForecastError) throw Error(currentWeekForecastError);
+    const {lineups, byTeam} = currentWeekForecast ?? matchupForecast(currentWeek);
     if (lineups.length % 2) throw Error('An even number of league teams is required.');
-    return {results:sampleMedian(lineups), final};
+    const scheduled = data.playoffModel.schedule[currentWeek - data.medianModel.lastScored - 1];
+    const pairs = data.weeks[currentWeek]?.map(game => game.map(row => row.id)) ?? scheduled ?? [];
+    return sampleMatchups(lineups, pairs.filter(pair => pair.length === 2 && pair.every(id => byTeam.has(id))));
   }
 
   function lineupSlotAverages(teamId) {
@@ -374,15 +409,10 @@ function startDashboard(snapshots, initialView) {
     board.toggleAttribute('data-fade-right', board.scrollLeft + board.clientWidth < board.scrollWidth - 1);
   }
 
-  let deviationPercent = defaultDeviationPercent;
   let playoffResults;
   let draftResults;
   let projectedPickOwner = 'all';
-  let draftDeviation = defaultDeviationPercent;
   let finishView = 'regular';
-  const scoreOverrides = new Map();
-  let overridesEnabled = false;
-  let overridesOpen = false;
 
   function playoffModelReady() {
     const model = data.playoffModel;
@@ -407,8 +437,6 @@ function startDashboard(snapshots, initialView) {
   }
 
   function simulatePlayoffs(draftOrder = false) {
-    const deviation = draftOrder ? draftDeviation : deviationPercent;
-    const useOverrides = !draftOrder && overridesEnabled;
     const {schedule, medianGame} = data.playoffModel;
     // Resolve projections and any fixed scores once before running the trials.
     const weeklyGames = schedule.map((games, index) => {
@@ -416,15 +444,21 @@ function startDashboard(snapshots, initialView) {
       return games.map(game => game.map(id => {
         const mean = playoffMean(week, id);
         const finalized = scoreFinalized(week, id);
-        const override = useOverrides && !finalized ? scoreOverrides.get(`${week}:${id}`) : undefined;
         const currentLineup = week === currentWeek ? currentWeekForecast?.byTeam.get(id) : undefined;
-        return {id, mean, currentWeek:currentLineup, fixed:override ?? (finalized ? Math.round(mean * 100) : undefined)};
+        return {id, mean, currentWeek:currentLineup, fixed:finalized ? Math.round(mean * 100) : undefined};
       }));
     });
     const playoffMeans = Array.from({length:3}, (_, round) => new Map(data.teams.map(team =>
       [team.id, playoffMean(data.medianModel.playoffStart + round, team.id)])));
+    // Pair teams on pregame expectations even if the quarterfinal is already live.
+    const pairingMeans = [0, 1].map(round => {
+      const week = data.medianModel.playoffStart + round;
+      return new Map(data.teams.map(({id}) => [id, lineupWeeks[week].teams[id]
+        .reduce((sum, slot) => sum + (slot.pregamePoints ?? 0), 0)]));
+    });
     const {counts, ...results} = simulateSeason({
-      leagueTeams: data.teams, weeklyGames, playoffMeans, medianGame, deviation, draftOrder,
+      championshipReseeding, pairingMeans,
+      leagueTeams: data.teams, weeklyGames, playoffMeans, medianGame, varianceMultiplier, draftOrder,
       currentWeekPlayoff: currentWeek === data.medianModel.playoffStart ? currentWeekForecast?.byTeam : undefined,
     });
     const rows = [...teams.values()].sort(compareStandings).map(team => counts.get(team.id));
@@ -433,16 +467,9 @@ function startDashboard(snapshots, initialView) {
 
   const percent = (count, total = trialCount) => `${(100 * count / total).toFixed(1)}%`;
 
-  function simulationControls(ready, deviation, view) {
-    return `<div class="card playoff-controls">
-        <label for="deviation-percent">Future-week standard deviation multiplier</label>
-        <div class="deviation-control">
-          <input id="deviation-percent" type="range" min="0" max="30" step="5" value="${deviation}">
-          <output for="deviation-percent">${deviation}%</output>
-        </div>
-        <div class="playoff-run"><button data-run-playoffs="${view}" ${ready ? '' : 'disabled'}>Run Monte Carlo</button>
-          <span class="simulation-spinner" role="status" aria-label="Running simulation" hidden></span></div>
-      </div>`;
+  function simulationButton(ready, view) {
+    return `<div class="playoff-run"><button data-run-playoffs="${view}" ${ready ? '' : 'disabled'}>Run Monte Carlo</button>
+      <span class="simulation-spinner" role="status" aria-label="Running simulation" hidden></span></div>`;
   }
 
   const finishDistributions = {
@@ -491,9 +518,22 @@ function startDashboard(snapshots, initialView) {
   }
 
   function projectedOwnershipBoard(year) {
+    const options = [['all', 'No Team Selected'], ...draftResults.rows.map(row => [String(row.id), name(row.id)])];
+    return `<section class="analytics">
+      <div class="heading"><div><h3>Projected Pick Ownership</h3>
+      <p>Dots show expected pick positions. Bars span the middle <span data-pick-coverage>${state.pickCoverage}%</span> of outcomes.</p></div>
+      <div class="filters"><label><span>m (<output for="pick-coverage">${state.pickCoverage}%</output>)</span>
+        <input type="range" id="pick-coverage" min="20" max="100" step="5" value="${state.pickCoverage}">
+      </label>${select('Pick owner', 'projectedPickOwner', options, projectedPickOwner)}</div></div>
+      <div class="finish-scroll" data-pick-ranges tabindex="0" role="region" aria-label="Projected pick ownership">
+        ${pickRangeRounds(year)}
+      </div>
+    </section>`;
+  }
+
+  function pickRangeRounds(year) {
     const picks = data.picks.filter(pick => pick.year === year);
     const rounds = [...new Set(picks.map(pick => pick.round))].sort((a, b) => a - b);
-    const options = [['all', 'No Team Selected'], ...draftResults.rows.map(row => [String(row.id), name(row.id)])];
     const standingByTeam = new Map([...teams.values()].sort(compareStandings)
       .map((team, index) => [team.id, index]));
     const positions = new Map(draftResults.rows.map(row => {
@@ -507,33 +547,24 @@ function startDashboard(snapshots, initialView) {
       return [row.id, {mean, low, high}];
     }));
     const x = slot => 100 * (slot - 1) / (teams.size - 1);
-    return `<section class="analytics">
-      <div class="heading"><div><h3>Projected Pick Ownership</h3>
-      <p>Dots show expected pick positions. Bars span the middle ${state.pickCoverage}% of outcomes.</p></div>
-      <div class="filters"><label>m (${state.pickCoverage}%)
-        <input type="range" data-field="pickCoverage" min="20" max="95" step="5" value="${state.pickCoverage}">
-      </label>${select('Pick owner', 'projectedPickOwner', options, projectedPickOwner)}</div></div>
-      <div class="finish-scroll" tabindex="0" role="region" aria-label="Projected pick ownership">
-        ${rounds.map(round => {
-          const roundPicks = picks.filter(pick => pick.round === round && positions.has(pick.original))
-            .sort((a, b) => standingByTeam.get(a.original) - standingByTeam.get(b.original));
-          return `<div class="pick-range-round"><h4>Round ${round}</h4><div class="pick-range-axis"
-            style="--pick-count:${roundPicks.length}">
-            ${Array.from({length:teams.size}, (_, index) =>
-              `<span class="pick-range-tick" style="left:${x(index + 1)}%">${index + 1}</span>`).join('')}
-            ${roundPicks.map((pick, index) => {
-              const {mean, low, high} = positions.get(pick.original);
-              const label = html(`Round ${round}, originally ${name(pick.original)}, owned by ${pick.owner == null ? 'Unassigned' : name(pick.owner)}. Expected pick ${mean.toFixed(2)}. Middle ${state.pickCoverage}% range ${low} to ${high}.`);
-              const highlighted = String(pick.owner) === projectedPickOwner;
-              return `<div class="pick-range ${highlighted ? 'pick-range-owned' : ''}" style="--lane:${index}">
-                <span class="pick-range-bar" style="left:${x(low)}%;width:${x(high)-x(low)}%"></span>
-                <span class="pick-range-dot" tabindex="0" title="${label}" aria-label="${label}" style="left:${x(mean)}%"></span>
-              </div>`;
-            }).join('')}
-          </div></div>`;
+    return rounds.map(round => {
+      const roundPicks = picks.filter(pick => pick.round === round && positions.has(pick.original))
+        .sort((a, b) => standingByTeam.get(b.original) - standingByTeam.get(a.original));
+      return `<div class="pick-range-round"><h4>Round ${round}</h4><div class="pick-range-axis"
+        style="--pick-count:${roundPicks.length}">
+        ${Array.from({length:teams.size}, (_, index) =>
+          `<span class="pick-range-tick" style="left:${x(index + 1)}%">${index + 1}</span>`).join('')}
+        ${roundPicks.map((pick, index) => {
+          const {mean, low, high} = positions.get(pick.original);
+          const label = html(`Round ${round}, originally ${name(pick.original)}, owned by ${pick.owner == null ? 'Unassigned' : name(pick.owner)}. Expected pick ${mean.toFixed(2)}. Middle ${state.pickCoverage}% range ${low} to ${high}.`);
+          const highlighted = String(pick.owner) === projectedPickOwner;
+          return `<div class="pick-range ${highlighted ? 'pick-range-owned' : ''}" style="--lane:${index}">
+            <span class="pick-range-bar" style="left:${x(low)}%;width:${x(high)-x(low)}%"></span>
+            <span class="pick-range-dot" tabindex="0" title="${label}" aria-label="${label}" style="left:${x(mean)}%"></span>
+          </div>`;
         }).join('')}
-      </div>
-    </section>`;
+      </div></div>`;
+    }).join('');
   }
 
   function draftProjections(year) {
@@ -541,7 +572,7 @@ function startDashboard(snapshots, initialView) {
     return `<section class="analytics draft-projections">
       <div class="heading"><div><h2>${year} Draft Projections</h2>
       <p>Simulate ${trialCount.toLocaleString()} regular seasons and ${postseasonsPerTrial} postseasons per season.</p></div></div>
-      ${simulationControls(ready, draftDeviation, 'draft')}
+      ${simulationButton(ready, 'draft')}
        ${!ready ? `<p>${html(currentWeekForecastError ?? 'Simulation requires a complete remaining schedule and lineup projections through Week 17.')}</p>`
         : draftResults ? `${projectedOwnershipBoard(year)}${probabilityHeatmap({
           title:'Draft position probabilities', rows:draftResults.rows, distribution:finishDistributions.postseason,
@@ -556,37 +587,12 @@ function startDashboard(snapshots, initialView) {
       const wins = Math.round(10 * games * rateTotal / trialCount) / 10;
       return `${points(wins, 1)} – ${points(games - wins, 1)}`;
     };
-    const overrideWeeks = [currentWeek, currentWeek + 1].map(week => {
-      const games = week < data.medianModel.playoffStart ? data.weeks[week] : null;
-      const editable = games?.length && games.every(game => game.length === 2 &&
-        game.every(row => week > data.medianModel.lastScored || Number.isFinite(row.points)));
-      return `<section><h3>Week ${week}</h3>${editable ? `<div class="cards">${games.map(game =>
-        `<div class="card">${game.map(row => {
-          if (scoreFinalized(week, row.id)) {
-            return `<div class="override-team">${html(name(row.id))}<strong class="override-final">${points(playoffMean(week, row.id))}</strong></div>`;
-          }
-          const projection = playoffMean(week, row.id);
-          const key = `${week}:${row.id}`;
-          const value = scoreOverrides.get(key);
-          return `<label class="override-team">${html(name(row.id))}
-            <input type="text" inputmode="decimal" data-score-override="${key}" value="${value == null ? '' : value / 100}"
-              placeholder="${Number.isFinite(projection) ? '~' + points(projection) : ''}"></label>`;
-        }).join('')}</div>`).join('')}</div>` : '<p>No regular-season matchups available.</p>'}</section>`;
-    }).join('');
     return `<div class="heading"><div><h2>Playoffs</h2>
       <p>Simulate ${trialCount.toLocaleString()} regular seasons and ${postseasonsPerTrial} postseasons per season.</p></div></div>
-      ${simulationControls(ready, deviationPercent, "playoffs")}
-      <details class="card score-overrides" ${overridesOpen ? 'open' : ''}>
-        <summary>Score overrides</summary>
-        <label><input type="checkbox" data-enable-overrides ${overridesEnabled ? 'checked' : ''}> Enable score overrides</label>
-        <div data-override-fields ${overridesEnabled ? '' : 'hidden'}>
-        <p>Enter a final team score to use in every trial. Blank fields use the recorded score for completed weeks and the simulation model for other weeks.</p>
-        ${overrideWeeks}
-        </div>
-      </details>
-      <p>The current week uses the NFL game clock and player scores to date. For future weeks, scoring standard deviation is the selected percentage of the team’s expected points.</p>
+      ${simulationButton(ready, 'playoffs')}
+      <p>The current week uses the NFL game clock and player scores to date. For future weeks, scoring variance equals the team’s projected points times the variance multiplier.</p>
       ${!ready ? `<p>${html(currentWeekForecastError ?? 'Simulation requires a complete remaining schedule, lineup projections for every simulated week, and a supported six-team bracket before the playoffs begin.')}</p>`
-      : playoffResults ? `<p>Results with future-week standard deviation set to ${playoffResults.deviationPercent}%.</p>
+      : playoffResults ? `<p>Results with future-week variance multiplier set to ${playoffResults.varianceMultiplier}.</p>
         ${simpleTable(['Team','Championship','Bye Qualification','Playoff Qualification','Expected Win Rate'],
         playoffResults.rows.map(row => [name(row.id), percent(row.champion, postseasonTrialCount), percent(row.bye), percent(row.qualified), percent(row.winRate)]))}
         ${probabilityHeatmap({
@@ -635,6 +641,22 @@ function startDashboard(snapshots, initialView) {
       </div><div class="projection-axis">Additional fantasy points</div>`;
   }
 
+  function bracketDiagram(toiletBowl) {
+    const projected = championshipReseeding === 'projection';
+    const image = toiletBowl ? 'toilet-bowl' : projected ? 'championship-projection' : 'championship';
+    const description = toiletBowl
+      ? '7 plays 10 and 8 plays 9. In the semifinals, 12 plays the higher-seeded quarterfinal loser and 11 plays the lower-seeded quarterfinal loser. The semifinal losers meet in the Toilet Bowl.'
+      : `${projected ? '3 plays Wild Card 2 and 4 plays Wild Card 1.' : '3 plays 6 and 4 plays 5.'} In the semifinals, 1 plays QF Winner 2 and 2 plays QF Winner 1. The semifinal winners meet in the final.`;
+    return `<figure class="bracket-diagram">
+      <div class="bracket-scroll" tabindex="0" role="region" aria-label="${toiletBowl ? 'Toilet Bowl' : 'Championship'} bracket">
+        <img src="./brackets/${image}.svg" width="900" height="320" alt="${description}">
+      </div>
+      <figcaption>${toiletBowl
+        ? 'This is a loser-advances bracket.  According to the league constitution, reseeding is done automatically according to regular-season standings in the semifinal round.'
+        : `According to the league constitution, the 3 seed chooses the assignment of the wild card teams, and the 1 seed chooses the assignment of the quarterfinals winners.  You can specify the model's reseeding logic in "Advanced Settings."`}</figcaption>
+    </figure>`;
+  }
+
   function methodology() {
     const moments = currentWeekMoments(projectionExamplePosition);
     const outcomes = currentWeekEventPoints.join(', ').replaceAll('-', '−');
@@ -656,7 +678,7 @@ function startDashboard(snapshots, initialView) {
       </section>
       <section class="card analytics">
         <h3>Current week projections</h3>
-        <p>The current-week simulations in Median, Playoffs, and Draft Projections add simulated points to each team’s Sleeper score at the last sync. ESPN supplies the game clock. An unstarted game has a full game remaining. At halftime, half remains. Finished games and players marked Out keep their recorded points.</p>
+        <p>The current-week simulations in Matchups, Playoffs, and Draft Projections add simulated points to each team’s Sleeper score at the last sync. ESPN supplies the game clock. An unstarted game has a full game remaining. At halftime, half remains. Finished games and players marked Out keep their recorded points. Matchups uses 50,001 trials. Tied head-to-head trials give either team an equal chance to win. Median ties count as half a win.</p>
         <p>Each player’s additional points are drawn from a compound Poisson distribution with four possible outcomes (${outcomes} points) and respective rates (${rates}).</p>
         <p>There are two parameters:</p>
         <ul>
@@ -669,7 +691,7 @@ function startDashboard(snapshots, initialView) {
           <figcaption>Distribution of additional points</figcaption>
           <div class="projection-control">
             <label for="remaining-projection"><span>Remaining projection (this is <var>p</var> x <var>t</var> = <var>k</var> x <var>t</var> x ${moments.mean})</span></label>
-            <div class="deviation-control"><input type="range" id="remaining-projection" min="1" max="25" step="1" value="${state.remainingProjection}">
+            <div class="range-control"><input type="range" id="remaining-projection" min="1" max="25" step="1" value="${state.remainingProjection}">
               <output for="remaining-projection">${state.remainingProjection}</output></div>
           </div>
           <p data-projection-summary></p>
@@ -683,34 +705,34 @@ function startDashboard(snapshots, initialView) {
       </section>
       <section class="card analytics">
         <h3>Playoffs</h3>
-        <p>The model simulates ${trialCount.toLocaleString()} regular seasons using weekly lineup projections. Each set of final standings seeds ${postseasonsPerTrial} independent postseason simulations. Both brackets use fixed matchups based on regular-season finish.</p>
+        <p>The model simulates ${trialCount.toLocaleString()} regular seasons using weekly lineup projections. Each set of final standings seeds ${postseasonsPerTrial} independent postseason simulations.</p>
         <h4>Championship bracket</h4>
-        <p>Seeds 1 and 2 have byes. Winners advance toward the championship.</p>
-        <pre style="overflow-x:auto">Week 15                 Week 16                       Week 17
-3 vs 6 ── winner ─────► 2 vs winner of 3 vs 6 ─┐
-4 vs 5 ── winner ─────► 1 vs winner of 4 vs 5 ─┴─────► Winners play for 1st / 2nd
-                              Semifinal losers ──────► Play for 3rd / 4th
-Both quarterfinal losers ──► Play for 5th / 6th</pre>
+        ${bracketDiagram(false)}
         <h4>Toilet Bowl bracket</h4>
-        <p>Seeds 11 and 12 have byes. Losers advance toward the Toilet Bowl.</p>
-        <pre style="overflow-x:auto">Week 15                 Week 16                       Week 17
-7 vs 10 ── loser ─────► 11 vs loser of 7 vs 10 ─┐
-8 vs 9 ─── loser ─────► 12 vs loser of 8 vs 9 ──┴─────► Losers play for 11th / 12th
-                              Semifinal winners ─────► Play for 9th / 10th
-Both first-round winners ──► Play for 7th / 8th</pre>
-        <p>The winner of each placement game earns the better finish. A future option will let you enter power rankings to model semifinal reseeding.</p>
+        ${bracketDiagram(true)}
+        <h4>Draft order</h4>
+        <p>Seeds 12 through 7 receive picks 1 through 6. Championship quarterfinal losers receive picks 7 and 8, and semifinal losers receive picks 9 and 10. Within each pair the worse regular-season seed picks earlier. The runner-up picks 11th and the champion picks 12th.</p>
       </section>`;
+  }
+
+  function settings() {
+    return `<div class="heading"><h2>Advanced Settings</h2></div>
+      <div class="stack settings-cards"><section class="card"><div class="filters">${select('Championship bracket reseeding', 'championshipReseeding', reseedingOptions, championshipReseeding)}</div></section>
+        <section class="card"><label for="variance-multiplier">Future-week variance multiplier</label>
+          <div class="range-control">
+            <input id="variance-multiplier" type="range" min="0" max="10" step="1" value="${varianceMultiplier}">
+            <output for="variance-multiplier">${varianceMultiplier}</output>
+          </div>
+        </section></div>`;
   }
 
   function render(focusSelector) {
     if (signal.aborted) return;
-    const overrides = content.querySelector('.score-overrides');
-    if (overrides) overridesOpen = overrides.open;
     tabs.forEach(tab => {
       if (tab.dataset.view === state.view) tab.setAttribute('aria-current', 'page');
       else tab.removeAttribute('aria-current');
     });
-    content.innerHTML = {standings, matchups, teams:leagueTeams, draft, playoffs, methodology}[state.view]();
+    content.innerHTML = {standings, matchups, teams:leagueTeams, draft, playoffs, methodology, settings}[state.view]();
     if (state.view === 'methodology') renderProjectionHistogram();
     const board = content.querySelector('.draft-scroll');
     if (board) {
@@ -743,16 +765,18 @@ Both first-round winners ──► Play for 7th / 8th</pre>
       return;
     }
     const {sort, team} = button.dataset;
-    if (button.hasAttribute('data-run-median')) {
-      const week = state.week;
-      medianForecasts.set(week, {loading:true});
+    if (button.hasAttribute('data-run-matchups')) {
+      matchupLoading = true;
+      matchupError = undefined;
       render();
+      await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
       try {
-        medianForecasts.set(week, await loadMedian(week));
+        matchupResults = runMatchupForecast();
       } catch (error) {
-        medianForecasts.set(week, {message:error.message});
+        matchupError = error.message;
       }
-      if (state.view === 'matchups' && state.week === week) render('[data-run-median]');
+      matchupLoading = false;
+      if (state.view === 'matchups' && state.week === currentWeek) render('[data-run-matchups]');
     } else if (button.hasAttribute('data-run-playoffs')) {
       button.disabled = true;
       const spinner = content.querySelector('.simulation-spinner');
@@ -779,40 +803,36 @@ Both first-round winners ──► Play for 7th / 8th</pre>
     }
   }, listenerOptions);
   content.addEventListener('input', event => {
+    if (event.target.id === 'pick-coverage') {
+      state.pickCoverage = event.target.valueAsNumber;
+      const coverage = `${state.pickCoverage}%`;
+      content.querySelector('output[for="pick-coverage"]').value = coverage;
+      content.querySelector('[data-pick-coverage]').textContent = coverage;
+      content.querySelector('[data-pick-ranges]').innerHTML = pickRangeRounds(data.season + 1);
+      return;
+    }
     if (event.target.id === 'remaining-projection') {
       state.remainingProjection = event.target.valueAsNumber;
       renderProjectionHistogram();
       return;
     }
-    const {scoreOverride} = event.target.dataset;
-    if (scoreOverride) {
-      const input = event.target;
-      const value = input.value;
-      if (!/^-?\d*(?:[.,]\d*)?$/.test(value)) {
-        const previous = scoreOverrides.get(scoreOverride);
-        input.value = input.dataset.lastNumericText ?? (previous == null ? '' : String(previous / 100));
-        return;
-      }
-      input.dataset.lastNumericText = value;
-      const cents = value ? Math.round(Number(value.replace(',', '.')) * 100) : NaN;
-      if (Number.isSafeInteger(cents)) scoreOverrides.set(scoreOverride, cents);
-      else scoreOverrides.delete(scoreOverride);
-      return;
-    }
-    if (event.target.id !== 'deviation-percent') return;
-    const deviation = event.target.valueAsNumber;
-    if (state.view === 'draft') draftDeviation = deviation;
-    else deviationPercent = deviation;
-    content.querySelector('output[for="deviation-percent"]').value = `${deviation}%`;
+    if (event.target.id !== 'variance-multiplier') return;
+    varianceMultiplier = event.target.valueAsNumber;
+    content.querySelector('output[for="variance-multiplier"]').value = `${varianceMultiplier}`;
+    try { localStorage.setItem(varianceStorageKey, String(varianceMultiplier)); } catch { /* Keep the in-memory selection. */ }
+    playoffResults = undefined;
+    draftResults = undefined;
   }, listenerOptions);
   content.addEventListener('change', event => {
-    if (event.target.matches('[data-enable-overrides]')) {
-      overridesEnabled = event.target.checked;
-      content.querySelector('[data-override-fields]').hidden = !overridesEnabled;
-      return;
-    }
     const {field} = event.target.dataset;
     if (!field) return;
+    if (field === 'championshipReseeding') {
+      championshipReseeding = event.target.value;
+      try { localStorage.setItem(reseedingStorageKey, championshipReseeding); } catch { /* The selection still applies in this session. */ }
+      playoffResults = undefined;
+      draftResults = undefined;
+      return;
+    }
     if (field === 'projectedPickOwner') {
       projectedPickOwner = event.target.value;
       render('[data-field="projectedPickOwner"]');
