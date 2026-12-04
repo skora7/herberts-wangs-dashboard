@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -26,15 +26,6 @@ jobs:
           python-version: '3.12'
       - name: Refresh snapshots
         run: python build.py
-      - name: Commit refreshed snapshots
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/sleeper.json data/projections.json data/lineups.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Refresh dashboard snapshots"
-            git push origin "HEAD:${GITHUB_REF}"
-          fi
       - name: Prepare static site
         run: |
           mkdir -p _site/data

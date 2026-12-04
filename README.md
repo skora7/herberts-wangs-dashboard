@@ -6,7 +6,7 @@ Run `python -m http.server 8765 --bind 127.0.0.1` in this folder and open `http:
 
 Run `python build.py` with Python 3.11 or newer and internet access to refresh the snapshots in `data/`. `sleeper.json` contains league data, matchup scores, and NFL game status. `projections.json` contains RotoWire projection records delivered by Sleeper. `lineups.json` contains starters for each team in Weeks 1–17. The build uses Sleeper’s recorded starters for completed weeks, keeps locked starters in place for an in-progress week, and fills open slots from the latest weekly projections.
 
-To share a refresh, commit the generated JSON files together and publish them with the dashboard.
+The snapshots are generated files ignored by Git. On a fresh clone, run `python build.py` before previewing. GitHub Actions generates and publishes its own snapshots to Pages on the existing schedule, on pushes to `main`, and on manual runs.
 
 `index.html` and `styles.css` define the page structure and appearance. `dashboard.js` loads snapshots, renders views, and prepares inputs for the Monte Carlo calculations in `simulations.js`. `sync-worker.js` runs `build.py` in the browser using Pyodide.
 
