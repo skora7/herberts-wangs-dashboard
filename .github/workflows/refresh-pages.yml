@@ -2,7 +2,9 @@ name: Refresh and publish dashboard
 
 on:
   schedule:
-    - cron: '48 0,14 * * *'
+    - cron: '48 0 * * *'
+      timezone: America/New_York
+    - cron: '48 14 * * *'
       timezone: America/New_York
   workflow_dispatch:
   push:
@@ -20,6 +22,20 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Log refresh trigger and start time
+        env:
+          TRIGGER_CRON: ${{ github.event.schedule }}
+        run: |
+          started_at=$(date +%s)
+          {
+            printf '### Dashboard refresh diagnostics\n\n'
+            printf -- '- Trigger: %s\n' "$GITHUB_EVENT_NAME"
+            printf -- '- Scheduled cron: `%s`\n' "${TRIGGER_CRON:-none}"
+            printf -- '- Build started (UTC): %s\n' "$(date -u -d "@$started_at" '+%Y-%m-%d %H:%M:%S %Z')"
+            printf -- '- Build started (Eastern): %s\n' "$(TZ=America/New_York date -d "@$started_at" '+%Y-%m-%d %H:%M:%S %Z')"
+            printf -- '- Run ID and attempt: %s / %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf -- '- Ref and commit: `%s` at `%s`\n' "$GITHUB_REF" "$GITHUB_SHA"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
