@@ -115,7 +115,76 @@ export function diagram(n) {
     emit(search(y,z),0,0);
     return out;
   }
-  function reorder(y,z,order) {
+  // The smallest cube containing Y intersected with a card fixes exactly
+  // the coordinates constant on that event. Intersecting it with Y gives
+  // the same event, so strict event inclusion reverses literal inclusion.
+  function maximal(y,list) {
+    const all=(1<<n)-1, seen=new Int32Array(level.length), live=new Uint8Array(level.length);
+    const bySize=Array.from({length:n+1},()=>[]);
+    let mask,value,zeros,ones,stamp;
+    function visit(v) {
+      if (v<2) return v;
+      if (seen[v]===stamp) return live[v];
+      seen[v]=stamp;
+      const bit=1<<level[v];
+      let ok=0;
+      if (!(value&bit) && visit(low[v])) {
+        zeros|=bit;
+        const skip=(1<<level[low[v]])-2*bit;
+        zeros|=skip; ones|=skip;
+        ok=1;
+      }
+      if ((!(mask&bit) || value&bit) && visit(high[v])) {
+        ones|=bit;
+        const skip=(1<<level[high[v]])-2*bit;
+        zeros|=skip; ones|=skip;
+        ok=1;
+      }
+      return live[v]=ok;
+    }
+    for (let i=0;i<list.length;i+=2) {
+      mask=list[i]; value=list[i+1]; stamp=i+1;
+      zeros=ones=(1<<level[y])-1;
+      visit(y);
+      // Skipped bits can vary unless fixed by the card itself.
+      const fixed=mask|(all&~(zeros&ones));
+      const positive=value|(fixed&~mask&ones);
+      let size=0;
+      for (let x=fixed;x;x&=x-1) size++;
+      bySize[size].push(i,fixed,positive);
+    }
+    // A trie of already retained, strictly shorter closures answers
+    // subset queries. Delay insertion until the entire size group passes.
+    const root=new Map(), out=[];
+    function contains(node,m,v) {
+      if (node.has(0)) return true;
+      for (let x=m;x;x&=x-1) {
+        const bit=x&-x, next=node.get(v&bit?bit:-bit);
+        if (next && contains(next,x^bit,v)) return true;
+      }
+      return false;
+    }
+    for (const group of bySize) {
+      const kept=[];
+      for (let j=0;j<group.length;j+=3) {
+        const i=group[j], m=group[j+1], v=group[j+2];
+        if (contains(root,m,v)) continue;
+        out.push(list[i],list[i+1]);
+        kept.push(m,v);
+      }
+      for (let j=0;j<kept.length;j+=2) {
+        let node=root;
+        for (let x=kept[j];x;x&=x-1) {
+          const bit=x&-x, literal=kept[j+1]&bit?bit:-bit;
+          if (!node.has(literal)) node.set(literal,new Map());
+          node=node.get(literal);
+        }
+        node.set(0,true); // End of a stored closure. Literal keys are nonzero.
+      }
+    }
+    return out;
+  }
+  function reorder(y,z,order,filter=false) {
     const next=diagram(n), memo=new Map(), restrictions=new Map();
     function restrict(v,i,x) {
       if (level[v]>=i) return child(v,i,x);
@@ -136,9 +205,10 @@ export function diagram(n) {
     }
     const a=build(y,0), b=build(z,0);
     restrictions.clear(); memo.clear();
-    return next.primes(a,b).map(x=>order.reduce((r,j,i)=>r|(((x>>i)&1)<<j),0));
+    const list=next.primes(a,b);
+    return (filter?next.maximal(a,list):list).map(x=>order.reduce((r,j,i)=>r|(((x>>i)&1)<<j),0));
   }
-  return {node,primes,reorder};
+  return {node,primes,reorder,maximal};
 
 }
 
@@ -196,7 +266,7 @@ export function solve(teams,id) {
     order.push(3*p,3*p+1,3*p+2);
     for (const j of [2*p,2*p+1]) if (j!==t) order.push(18+rivals.indexOf(j));
   }
-  return reorder(y,z,order);
+  return reorder(y,z,order,true);
 }
 
 export function conditions(teams,id,mask,value) {

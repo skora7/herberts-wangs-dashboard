@@ -19,6 +19,17 @@ for (let code=0;code<6561;code++) {
   }
   for (let i=0;i<list.length;i+=2) actual.push(8*list[i]+list[i+1]);
   assert.deepEqual(actual.sort((a,b)=>a-b),expected);
+  // Compare actual sets of winning vertices, independently of closures.
+  function event(cube) {
+    return labels.reduce((set,label,x)=>label===1 && (x&(cube>>3))===(cube&7)
+      ? set|(1<<x) : set,0);
+  }
+  const maximal=expected.filter(c=>!expected.some(d=>
+    event(c)!==event(d) && (event(c)&event(d))===event(c)));
+  const filtered=d.reorder(build(1),build(2),[2,0,1],true);
+  const kept=[];
+  for (let i=0;i<filtered.length;i+=2) kept.push(8*filtered[i]+filtered[i+1]);
+  assert.deepEqual(kept.sort((a,b)=>a-b),maximal);
 }
 console.log('All 6,561 partial truth tables passed.');
 const data=JSON.parse(fs.readFileSync('data/sleeper.json'));

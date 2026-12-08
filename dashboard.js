@@ -776,7 +776,8 @@ function startDashboard(snapshots, initialView) {
       cards.push(`<article class="card"><div class="eyebrow">Scenario ${(i+1).toLocaleString()}</div>
         <ul>${lines.map(line=>'<li>'+html(line)+'</li>').join('')}</ul></article>`);
     }
-    return intro+`<div class="heading scenario-pages"><div role="status"><strong>${count.toLocaleString()} scenarios</strong> · Fewest conditions first</div>
+    return intro+`<p>Cards covered by a single broader scenario are hidden. Cards covering exactly the same outcomes are kept.</p>
+      <div class="heading scenario-pages"><div role="status"><strong>${count.toLocaleString()} scenarios</strong> · Fewest conditions first</div>
       <div class="filters"><button data-page="${page-1}" ${page?'':'disabled'}>Previous</button>
       <label>Page of ${pages.toLocaleString()}<input type="number" min="1" max="${pages}" value="${page+1}" data-jump></label>
       <button data-page="${page+1}" ${page+1===pages?'disabled':''}>Next</button></div></div>
