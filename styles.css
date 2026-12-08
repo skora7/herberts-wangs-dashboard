@@ -47,6 +47,13 @@
     .team:hover { text-decoration:underline; }
     .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); gap:12px; }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:15px; }
+    [data-search] { background:var(--lime); color:var(--bg); font-weight:700; }
+    .scenario-pages, #content > p + article.card, #content > p + h3 { margin-top:20px; }
+    .scenario-pages input { background:var(--panel); color:inherit; border:1px solid var(--line); border-radius:9px; padding:10px; width:7rem; font:inherit; }
+    .scenario-pages button:disabled, [data-search]:disabled { opacity:.45; cursor:default; }
+    .scenarios ul { padding-left:1.2rem; margin:10px 0 0; }
+    .scenarios li + li { margin-top:7px; }
+    .scenarios li::marker { color:var(--lime); }
     .playoff-run { margin-bottom:10px; display:flex; align-items:center; gap:calc(10px + 3mm); }
     .simulation-spinner { width:1rem; height:1rem; border:2px solid var(--line); border-top-color:var(--lime); border-radius:50%; animation:simulation-spin .7s linear infinite; }
     @keyframes simulation-spin { to { transform:rotate(1turn); } }

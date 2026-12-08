@@ -46,7 +46,7 @@ jobs:
         run: |
           mkdir -p _site/data
           cp -r brackets _site/
-          cp index.html styles.css dashboard.js simulations.js sync-worker.js build.py _site/
+          cp index.html styles.css dashboard.js simulations.js clinching.js sync-worker.js build.py _site/
           cp data/sleeper.json data/projections.json data/lineups.json _site/data/
       - uses: actions/upload-pages-artifact@v4
         with:

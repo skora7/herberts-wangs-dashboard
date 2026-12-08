@@ -3,6 +3,8 @@ import {
   postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, sampleMatchups, simulateSeason, trialCount,
 } from './simulations.js?v=projected-median';
 
+import {standings as throughWeek13, conditions} from './clinching.js';
+
 const sessionSnapshotKey = 'dashboard-builder-snapshots-v1';
 const lastRegularSeasonWeek = 14;
 const lineupSlotLabels = ['QB', 'RB1', 'RB2', 'WR1', 'WR2', 'TE', 'FLEX1', 'FLEX2', 'SUPERFLEX'];
@@ -726,13 +728,68 @@ function startDashboard(snapshots, initialView) {
         </section></div>`;
   }
 
+  let field, worker, results, problem, page=0;
+  const perPage=24;
+  state.clinchTeam=teamOptions[0][0];
+  try { field=throughWeek13(data); } catch (error) { problem=error.message; }
+  function resetSearch() {
+    worker?.terminate();
+    worker=results=undefined;
+    if (field) problem=undefined;
+    page=0;
+  }
+  signal.addEventListener('abort',resetSearch);
+  function runSearch() {
+    resetSearch();
+    function finish(message) {
+      if (worker!==job) return;
+      resetSearch();
+      results=message.results;
+      problem=message.error;
+      if (state.view==='clinching') render('[data-search]');
+    }
+    let job;
+    try {
+      job=worker=new Worker('./clinching.js',{type:'module'});
+      job.onmessage=event=>finish(event.data);
+      job.onerror=()=>finish({error:'Search interrupted. Please retry or choose another team.'});
+      job.postMessage({teams:field,id:state.clinchTeam});
+    } catch (error) { finish({error:error.message}); }
+  }
+  function clinching() {
+    const team=field?.find(x=>x.id===state.clinchTeam);
+    const count=results?.length/2, pages=Math.ceil(count/perPage);
+    const heading=`<div class="heading"><div><div class="eyebrow">Week 14 · Top six</div>
+      <h2>Clinching Scenarios</h2></div><div class="filters">
+      ${select('Team','clinchTeam',teamOptions,state.clinchTeam)}
+      <button data-search ${field?'':'disabled'}>${worker?'Cancel':'Run'}</button></div></div>`;
+    if (!team) return heading+'<p>'+html(problem)+'</p>';
+    const intro=heading+`<p>Through Week 13 · ${html(team.name)} · ${team.wins} wins · ${points(team.pf/100)} PF</p>
+      <p>Meet every condition on any one card to clinch. All margins refer to Week 14 scores.
+      Scores are uncapped. Head-to-head, median and final PF ties are excluded.</p>`;
+    if (!results) return intro+`<p role="status">${html(problem || (worker?'Searching all feasible outcomes…':'Choose a team and click Run.'))}</p>`;
+    if (!count) return intro+'<h3 role="status">Eliminated · No feasible path to the playoffs.</h3>';
+    if (!results[0]) return intro+'<article class="card"><h3>Already clinched</h3>No Week 14 conditions are required.</article>';
+    const cards=[];
+    for (let i=page*perPage;i<Math.min(count,(page+1)*perPage);i++) {
+      const lines=conditions(field,team.id,results[2*i],results[2*i+1]);
+      cards.push(`<article class="card"><div class="eyebrow">Scenario ${(i+1).toLocaleString()}</div>
+        <ul>${lines.map(line=>'<li>'+html(line)+'</li>').join('')}</ul></article>`);
+    }
+    return intro+`<div class="heading scenario-pages"><div role="status"><strong>${count.toLocaleString()} scenarios</strong> · Fewest conditions first</div>
+      <div class="filters"><button data-page="${page-1}" ${page?'':'disabled'}>Previous</button>
+      <label>Page of ${pages.toLocaleString()}<input type="number" min="1" max="${pages}" value="${page+1}" data-jump></label>
+      <button data-page="${page+1}" ${page+1===pages?'disabled':''}>Next</button></div></div>
+      <div class="cards scenarios">${cards.join('')}</div>`;
+  }
+
   function render(focusSelector) {
     if (signal.aborted) return;
     tabs.forEach(tab => {
       if (tab.dataset.view === state.view) tab.setAttribute('aria-current', 'page');
       else tab.removeAttribute('aria-current');
     });
-    content.innerHTML = {standings, matchups, teams:leagueTeams, draft, playoffs, methodology, settings}[state.view]();
+    content.innerHTML = {standings, matchups, teams:leagueTeams, draft, playoffs, clinching, methodology, settings}[state.view]();
     if (state.view === 'methodology') renderProjectionHistogram();
     const board = content.querySelector('.draft-scroll');
     if (board) {
@@ -759,6 +816,16 @@ function startDashboard(snapshots, initialView) {
   content.addEventListener('click', async event => {
     const button = event.target.closest('button');
     if (!button) return;
+    if (button.hasAttribute('data-search')) {
+      if (worker) resetSearch(); else runSearch();
+      render('[data-search]');
+      return;
+    }
+    if (button.hasAttribute('data-page')) {
+      page=Number(button.dataset.page);
+      render();
+      return;
+    }
     if (button.dataset.teamSection) {
       state.teamSection = button.dataset.teamSection;
       render(`[data-team-section="${state.teamSection}"]`);
@@ -824,7 +891,13 @@ function startDashboard(snapshots, initialView) {
     draftResults = undefined;
   }, listenerOptions);
   content.addEventListener('change', event => {
+    if (event.target.hasAttribute('data-jump')) {
+      if (event.target.value && event.target.validity.valid) page=event.target.valueAsNumber-1;
+      render();
+      return;
+    }
     const {field} = event.target.dataset;
+    if (field==='clinchTeam') resetSearch();
     if (!field) return;
     if (field === 'championshipReseeding') {
       championshipReseeding = event.target.value;
