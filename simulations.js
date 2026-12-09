@@ -272,3 +272,14 @@ export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, pairingM
   const games = wins + losses + ties + remainingGames;
   return {counts, cutoffs, games, varianceMultiplier};
 }
+
+if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
+  self.onmessage = ({data:{view, input}}) => {
+    try {
+      const results = view === 'matchups' ? sampleMatchups(input.lineups, input.pairs) : simulateSeason(input);
+      self.postMessage({results});
+    } catch (error) {
+      self.postMessage({error:error.message});
+    }
+  };
+}

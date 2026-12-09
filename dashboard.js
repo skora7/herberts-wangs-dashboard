@@ -1,7 +1,7 @@
 import {
   currentWeekDistribution, currentWeekEventPoints, currentWeekEventRates, currentWeekMoments,
-  postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, sampleMatchups, simulateSeason, trialCount,
-} from './simulations.js?v=matchup-expectations';
+  postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, trialCount,
+} from './simulations.js?v=automatic-runs';
 
 import {standings as throughWeek13, conditions} from './clinching.js';
 
@@ -38,6 +38,23 @@ async function syncSleeper() {
   }
 }
 
+async function runMonteCarlo(view, input, signal) {
+  const worker = new Worker('./simulations.js?v=automatic-runs', {type:'module'});
+  let abort;
+  try {
+    return await new Promise((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, {once:true});
+      worker.onmessage = ({data}) => data.error ? reject(Error(data.error)) : resolve(data.results);
+      worker.onerror = () => reject(Error('Could not run the simulation.'));
+      worker.postMessage({view, input});
+    });
+  } finally {
+    signal.removeEventListener('abort', abort);
+    worker.terminate();
+  }
+}
+
 async function publishedSnapshots() {
   const optionalSnapshot = path => fetch(path, {cache:'no-cache'})
     .then(response => response.ok ? response.json() : null)
@@ -50,11 +67,11 @@ async function publishedSnapshots() {
   return {league: data, projections: await projectionRequest, lineups: await lineupRequest};
 }
 
-function startDashboard(snapshots, initialView) {
+function startDashboard(snapshots, previous) {
   const {league: data, projections: projectionSnapshot, lineups: lineupSnapshot} = snapshots;
   const projectionWeeks = projectionSnapshot?.season === data.season ? projectionSnapshot.weeks : null;
   const lineupWeeks = lineupSnapshot?.season === data.season ? lineupSnapshot.weeks : null;
-  // A fresh snapshot gets fresh state and event handlers, including after a manual sync.
+  // Cancel work and event handlers associated with the old data.
   dashboardEvents?.abort();
   dashboardEvents = new AbortController();
   const {signal} = dashboardEvents;
@@ -77,13 +94,23 @@ function startDashboard(snapshots, initialView) {
   const matchupWeeks = Array.from({length:lastRegularSeasonWeek}, (_, index) => lastRegularSeasonWeek - index);
   const currentWeek = data.currentWeek ?? weeks[0] ?? 1;
   const selectedWeek = Math.min(lastRegularSeasonWeek, currentWeek);
-  const view = tabs.find(tab => !tab.hidden && tab.dataset.view === initialView)?.dataset.view ?? 'standings';
+  const view = previous?.state.view ?? 'standings';
   const teamSections = ['Assets', 'Stats', 'Lineups'];
   const teamOptions = [...teams.values()].sort((a,b) => a.name.localeCompare(b.name)).map(team => [team.id, team.name]);
   const state = {
     view, sort:'record', direction:-1, week:selectedWeek,
     team:data.teams[0]?.id, teamSection:'Assets', lineupWeek:selectedWeek, pickCoverage:60, remainingProjection:1,
+    projectedPickOwner:'all', finishView:'regular',
   };
+  if (previous?.season === data.season) {
+    Object.assign(state, previous.state);
+    if (state.week === previous.selectedWeek) state.week = selectedWeek;
+    if (state.lineupWeek === previous.selectedWeek) state.lineupWeek = selectedWeek;
+    if (!teams.has(state.team)) state.team = data.teams[0]?.id;
+    if (!teams.has(Number(state.projectedPickOwner))) state.projectedPickOwner = 'all';
+  } else {
+    previous = undefined;
+  }
   document.title = `${data.name} · Dynasty Dashboard`;
   document.querySelector('#league').textContent = data.name;
   document.querySelector('#season').textContent = `${data.season} season · ${teams.size} teams`;
@@ -151,8 +178,12 @@ function startDashboard(snapshots, initialView) {
     (week === currentWeek && (data.currentWeekFinished || finalizedTeams.has(id) ||
       currentWeekForecast?.byTeam.get(id)?.finalized));
 
-  const matchupSimulations = new Map();
-  const selectedMatchups = new Map();
+  const carryResults = simulation => ({
+    results:simulation?.results, stale:!!simulation?.results, requested:simulation?.requested,
+  });
+  const matchupSimulations = new Map([...(previous?.matchupSimulations ?? [])]
+    .map(([week, simulation]) => [week, carryResults(simulation)]));
+  const selectedMatchups = new Map(previous?.selectedMatchups);
 
   function matchupGames(week) {
     const scheduled = data.playoffModel.schedule[week - data.medianModel.lastScored - 1];
@@ -224,12 +255,13 @@ function startDashboard(snapshots, initialView) {
     const {week} = state;
     const games = matchupGames(week);
     const forecast = week >= currentWeek;
-    const {results, loading, error} = matchupSimulations.get(week) ?? {};
+    const simulation = matchupSimulations.get(week);
+    const {results, loading} = simulation ?? {};
     const heading = `<div class="heading"><div><h2>Matchups</h2><p>Browse weekly scores by team.</p></div>
       <div class="filters">${select('Week','week', matchupWeeks.map(week => [week, `Week ${week}`]), state.week)}
       ${forecast && games.length ? `<button data-run-matchups ${loading ? 'disabled' : ''}>${loading ? 'Simulating…' : 'Run Monte Carlo'}</button>` : ''}</div></div>`;
     const empty = '<p>No matchups available for this selection.</p>';
-    if (forecast) return `${heading}${error ? `<p role="status">${html(error)}</p>` : ''}
+    if (forecast) return `${heading}${simulationStatus(simulation)}
       ${games.length ? `<div class="cards current-matchups">${games.map(game =>
         `<article class="card">${matchupHeader(game, week, results)}</article>`).join('')}</div>` : empty}
       ${results ? `<p class="matchup-projected-median">Projected median <strong>${points(results.projectedMedian, 1)}</strong></p>` : ''}
@@ -329,13 +361,13 @@ function startDashboard(snapshots, initialView) {
     }
   }
 
-  function runMatchupForecast(week) {
+  function matchupSimulationInput(week) {
     if (week === currentWeek && currentWeekForecastError) throw Error(currentWeekForecastError);
     const forecast = week === currentWeek ? currentWeekForecast : undefined;
     const {lineups, byTeam} = forecast ?? matchupForecast(week);
     if (lineups.length % 2) throw Error('An even number of league teams is required.');
     const pairs = matchupGames(week).map(game => game.map(row => row.id));
-    return sampleMatchups(lineups, pairs.filter(pair => pair.length === 2 && pair.every(id => byTeam.has(id))));
+    return {lineups, pairs:pairs.filter(pair => pair.length === 2 && pair.every(id => byTeam.has(id)))};
   }
 
   function lineupSlotAverages(teamId) {
@@ -457,10 +489,19 @@ function startDashboard(snapshots, initialView) {
     board.toggleAttribute('data-fade-right', board.scrollLeft + board.clientWidth < board.scrollWidth - 1);
   }
 
-  let playoffResults;
-  let draftResults;
-  let projectedPickOwner = 'all';
-  let finishView = 'regular';
+  const seasonSimulations = {
+    draft:carryResults(previous?.seasonSimulations.draft),
+    playoffs:carryResults(previous?.seasonSimulations.playoffs),
+  };
+  let seasonSettingsVersion = 0;
+
+  function invalidateSeasonSimulations() {
+    seasonSettingsVersion++;
+    for (const simulation of Object.values(seasonSimulations)) {
+      simulation.stale = true;
+      simulation.error = undefined;
+    }
+  }
 
   function playoffModelReady() {
     const model = data.playoffModel;
@@ -484,7 +525,7 @@ function startDashboard(snapshots, initialView) {
     return projectedLineupTotal(week, teamId);
   }
 
-  function simulatePlayoffs(draftOrder = false) {
+  function seasonSimulationInput(draftOrder) {
     const {schedule, medianGame} = data.playoffModel;
     // Resolve projections and any fixed scores once before running the trials.
     const weeklyGames = schedule.map((games, index) => {
@@ -504,20 +545,24 @@ function startDashboard(snapshots, initialView) {
       return new Map(data.teams.map(({id}) => [id, lineupWeeks[week].teams[id]
         .reduce((sum, slot) => sum + (slot.pregamePoints ?? 0), 0)]));
     });
-    const {counts, ...results} = simulateSeason({
+    return {
       championshipReseeding, pairingMeans,
       leagueTeams: data.teams, weeklyGames, playoffMeans, medianGame, varianceMultiplier, draftOrder,
       currentWeekPlayoff: currentWeek === data.medianModel.playoffStart ? currentWeekForecast?.byTeam : undefined,
-    });
-    const rows = [...teams.values()].sort(compareStandings).map(team => counts.get(team.id));
-    return {...results, rows};
+    };
   }
 
   const percent = (count, total = trialCount) => `${(100 * count / total).toFixed(1)}%`;
 
   function simulationButton(ready, view) {
-    return `<div class="playoff-run"><button data-run-playoffs="${view}" ${ready ? '' : 'disabled'}>Run Monte Carlo</button>
-      <span class="simulation-spinner" role="status" aria-label="Running simulation" hidden></span></div>`;
+    const {loading} = seasonSimulations[view];
+    return `<div class="playoff-run"><button data-run-playoffs ${ready && !loading ? '' : 'disabled'}>
+      ${loading ? 'Simulating…' : 'Run Monte Carlo'}</button>
+      <span class="simulation-spinner" aria-hidden="true" ${loading ? '' : 'hidden'}></span></div>${simulationStatus(seasonSimulations[view])}`;
+  }
+
+  function simulationStatus(simulation) {
+    return simulation?.error ? `<p role="status">${html(simulation.error)}</p>` : '';
   }
 
   const finishDistributions = {
@@ -566,13 +611,14 @@ function startDashboard(snapshots, initialView) {
   }
 
   function projectedOwnershipBoard(year) {
+    const draftResults = seasonSimulations.draft.results;
     const options = [['all', 'No Team Selected'], ...draftResults.rows.map(row => [String(row.id), name(row.id)])];
     return `<section class="analytics">
       <div class="heading"><div><h3>Projected Pick Ownership</h3>
       <p>Dots show expected pick positions. Bars span the middle <span data-pick-coverage>${state.pickCoverage}%</span> of outcomes.</p></div>
       <div class="filters"><label><span>m (<output for="pick-coverage">${state.pickCoverage}%</output>)</span>
         <input type="range" id="pick-coverage" min="20" max="100" step="5" value="${state.pickCoverage}">
-      </label>${select('Pick owner', 'projectedPickOwner', options, projectedPickOwner)}</div></div>
+      </label>${select('Pick owner', 'projectedPickOwner', options, state.projectedPickOwner)}</div></div>
       <div class="finish-scroll" data-pick-ranges tabindex="0" role="region" aria-label="Projected pick ownership">
         ${pickRangeRounds(year)}
       </div>
@@ -580,6 +626,7 @@ function startDashboard(snapshots, initialView) {
   }
 
   function pickRangeRounds(year) {
+    const draftResults = seasonSimulations.draft.results;
     const picks = data.picks.filter(pick => pick.year === year);
     const rounds = [...new Set(picks.map(pick => pick.round))].sort((a, b) => a - b);
     const standingByTeam = new Map([...teams.values()].sort(compareStandings)
@@ -605,7 +652,7 @@ function startDashboard(snapshots, initialView) {
         ${roundPicks.map((pick, index) => {
           const {mean, low, high} = positions.get(pick.original);
           const label = html(`Round ${round}, originally ${name(pick.original)}, owned by ${pick.owner == null ? 'Unassigned' : name(pick.owner)}. Expected pick ${mean.toFixed(2)}. Middle ${state.pickCoverage}% range ${low} to ${high}.`);
-          const highlighted = String(pick.owner) === projectedPickOwner;
+          const highlighted = String(pick.owner) === state.projectedPickOwner;
           return `<div class="pick-range ${highlighted ? 'pick-range-owned' : ''}" style="--lane:${index}">
             <span class="pick-range-bar" style="left:${x(low)}%;width:${x(high)-x(low)}%"></span>
             <span class="pick-range-dot" tabindex="0" title="${label}" aria-label="${label}" style="left:${x(mean)}%"></span>
@@ -617,6 +664,7 @@ function startDashboard(snapshots, initialView) {
 
   function draftProjections(year) {
     const ready = playoffModelReady();
+    const draftResults = seasonSimulations.draft.results;
     return `<section class="analytics draft-projections">
       <div class="heading"><div><h2>${year} Draft Projections</h2>
       <p>Simulate ${trialCount.toLocaleString()} regular seasons and ${postseasonsPerTrial} postseasons per season.</p></div></div>
@@ -630,6 +678,7 @@ function startDashboard(snapshots, initialView) {
 
   function playoffs() {
     const ready = playoffModelReady();
+    const playoffResults = seasonSimulations.playoffs.results;
     const cutoffRecord = rateTotal => {
       const games = playoffResults.games;
       const wins = Math.round(10 * games * rateTotal / trialCount) / 10;
@@ -646,14 +695,14 @@ function startDashboard(snapshots, initialView) {
           percent(row.qualified), (row.winRate / trialCount).toFixed(3)]))}
         ${probabilityHeatmap({
           title:'Finish probabilities', rows:playoffResults.rows,
-          distribution:finishView === 'postseason' ? finishDistributions.postseason : finishDistributions.regular,
-          controls:select('Season stage', 'finishView', [['regular','Regular season'], ['postseason','Postseason']], finishView),
+          distribution:state.finishView === 'postseason' ? finishDistributions.postseason : finishDistributions.regular,
+          controls:select('Season stage', 'finishView', [['regular','Regular season'], ['postseason','Postseason']], state.finishView),
         })}
         <section class="analytics"><dl class="metrics">
         <div class="card"><dt>Projected Playoff Cutoff</dt><dd>${cutoffRecord(playoffResults.cutoffs.playoff)}</dd></div>
         <div class="card"><dt>Projected Bye Cutoff</dt><dd>${cutoffRecord(playoffResults.cutoffs.bye)}</dd></div>
         </dl><p>Average records of the 6th and 2nd seeds across all trials. Ties count as half a win and half a loss.</p></section>`
-        : '<p>Run the simulation to see estimated probabilities.</p>'}`;
+        : ''}`;
   }
 
   function renderProjectionHistogram() {
@@ -833,6 +882,7 @@ function startDashboard(snapshots, initialView) {
 
   function render(focusSelector) {
     if (signal.aborted) return;
+    startSimulation();
     tabs.forEach(tab => {
       if (tab.dataset.view === state.view) tab.setAttribute('aria-current', 'page');
       else tab.removeAttribute('aria-current');
@@ -855,6 +905,59 @@ function startDashboard(snapshots, initialView) {
       });
     }
     if (focusSelector) content.querySelector(focusSelector)?.focus();
+  }
+
+  function startSimulation(view = state.view, week = state.week, reroll = false) {
+    const isMatchups = view === 'matchups';
+    if (isMatchups ? week < currentWeek || !matchupGames(week).length
+      : !Object.hasOwn(seasonSimulations, view) || !playoffModelReady()) return;
+    const simulation = isMatchups ? matchupSimulations.get(week) ?? {} : seasonSimulations[view];
+    if (simulation.loading) return simulation.pending;
+    if (!reroll && (simulation.error || simulation.results && !simulation.stale)) return;
+    simulation.loading = true;
+    simulation.requested = true;
+    simulation.error = undefined;
+    if (isMatchups) matchupSimulations.set(week, simulation);
+    const settingsVersion = seasonSettingsVersion;
+
+    simulation.pending = (async () => {
+      try {
+        // Let render show the loading state before preparing the simulation inputs.
+        await Promise.resolve();
+        if (signal.aborted) return;
+        const input = isMatchups ? matchupSimulationInput(week) : seasonSimulationInput(view === 'draft');
+        const results = await runMonteCarlo(view, input, signal);
+        if (signal.aborted || (!isMatchups && settingsVersion !== seasonSettingsVersion)) return;
+        if (!isMatchups) {
+          results.rows = [...teams.values()].sort(compareStandings).map(team => results.counts.get(team.id));
+          delete results.counts;
+        }
+        simulation.results = results;
+        simulation.stale = false;
+      } catch (error) {
+        if (!signal.aborted && (isMatchups || settingsVersion === seasonSettingsVersion)) simulation.error = error.message;
+      } finally {
+        simulation.loading = false;
+        simulation.pending = undefined;
+        if (!signal.aborted && state.view === view && (!isMatchups || state.week === week)) {
+          const field = content.contains(document.activeElement) ? document.activeElement.dataset?.field : undefined;
+          render(field ? `[data-field="${field}"]` : undefined);
+        }
+      }
+    })();
+    return simulation.pending;
+  }
+
+  async function refreshPreviousSimulations() {
+    await startSimulation();
+    for (const [view, simulation] of Object.entries(seasonSimulations)) {
+      if (signal.aborted) return;
+      if (simulation.requested) await startSimulation(view);
+    }
+    for (const week of matchupSimulations.keys()) {
+      if (signal.aborted) return;
+      await startSimulation('matchups', week);
+    }
   }
 
   function setSettingsOpen(open) {
@@ -882,7 +985,7 @@ function startDashboard(snapshots, initialView) {
     setSettingsOpen(false);
     render();
   }, listenerOptions));
-  content.addEventListener('click', async event => {
+  content.addEventListener('click', event => {
     const button = event.target.closest('button');
     if (!button) return;
     if (button.hasAttribute('data-search')) {
@@ -901,38 +1004,9 @@ function startDashboard(snapshots, initialView) {
       return;
     }
     const {sort, team} = button.dataset;
-    if (button.hasAttribute('data-run-matchups')) {
-      const {week} = state;
-      const simulation = matchupSimulations.get(week) ?? {};
-      if (simulation.loading) return;
-      simulation.loading = true;
-      simulation.error = undefined;
-      matchupSimulations.set(week, simulation);
+    if (button.hasAttribute('data-run-matchups') || button.hasAttribute('data-run-playoffs')) {
+      startSimulation(state.view, state.week, true);
       render();
-      await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-      if (signal.aborted) return;
-      try {
-        simulation.results = runMatchupForecast(week);
-      } catch (error) {
-        simulation.error = error.message;
-      }
-      simulation.loading = false;
-      if (state.view === 'matchups' && state.week === week) render('[data-run-matchups]');
-    } else if (button.hasAttribute('data-run-playoffs')) {
-      button.disabled = true;
-      const spinner = content.querySelector('.simulation-spinner');
-      spinner.hidden = false;
-      try {
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        if (signal.aborted) return;
-        const view = button.dataset.runPlayoffs;
-        if (view === 'draft') draftResults = simulatePlayoffs(true);
-        else playoffResults = simulatePlayoffs();
-        if (state.view === view) render('[data-run-playoffs]');
-      } finally {
-        spinner.hidden = true;
-        button.disabled = false;
-      }
     } else if (sort) {
       state.direction = state.sort === sort ? -state.direction : sort === 'name' ? 1 : -1;
       state.sort = sort;
@@ -961,8 +1035,7 @@ function startDashboard(snapshots, initialView) {
     varianceMultiplier = event.target.valueAsNumber;
     content.querySelector('output[for="variance-multiplier"]').value = `${varianceMultiplier}`;
     try { localStorage.setItem(varianceStorageKey, String(varianceMultiplier)); } catch { /* Keep the in-memory selection. */ }
-    playoffResults = undefined;
-    draftResults = undefined;
+    invalidateSeasonSimulations();
   }, listenerOptions);
   content.addEventListener('change', event => {
     if (event.target.hasAttribute('data-jump')) {
@@ -976,17 +1049,16 @@ function startDashboard(snapshots, initialView) {
     if (field === 'championshipReseeding') {
       championshipReseeding = event.target.value;
       try { localStorage.setItem(reseedingStorageKey, championshipReseeding); } catch { /* The selection still applies in this session. */ }
-      playoffResults = undefined;
-      draftResults = undefined;
+      invalidateSeasonSimulations();
       return;
     }
     if (field === 'projectedPickOwner') {
-      projectedPickOwner = event.target.value;
+      state.projectedPickOwner = event.target.value;
       render('[data-field="projectedPickOwner"]');
       return;
     }
     if (field === 'finishView') {
-      finishView = event.target.value;
+      state.finishView = event.target.value;
       render('[data-field="finishView"]');
       return;
     }
@@ -999,30 +1071,36 @@ function startDashboard(snapshots, initialView) {
     if (board) updateDraftFade(board);
   }, listenerOptions);
   render();
+  if (previous) void refreshPreviousSimulations();
+  return {state, season:data.season, selectedWeek, matchupSimulations, selectedMatchups, seasonSimulations};
 }
 
 async function initializeDashboard() {
   const syncButton = document.querySelector('#sync-data');
   const syncStatus = document.querySelector('#sync-status');
-  const published = await publishedSnapshots();
   let cached;
   try {
     cached = JSON.parse(sessionStorage.getItem(sessionSnapshotKey));
   } catch (error) {
     console.warn('Could not restore this tab’s Sleeper sync.', error);
   }
+  const published = await publishedSnapshots().catch(error => {
+    if (cached?.league) return cached;
+    throw error;
+  });
   const useCached = Date.parse(cached?.league?.updated) > Date.parse(published.league.updated);
-  startDashboard(useCached ? cached : published);
-  if (useCached) syncStatus.textContent = 'Synced for this tab.';
-  syncButton.disabled = false;
-  syncButton.addEventListener('click', async () => {
+  let dashboard = startDashboard(useCached ? cached : published);
+  let syncing = false;
+
+  async function sync() {
+    if (syncing) return;
+    syncing = true;
     syncButton.disabled = true;
     syncStatus.textContent = 'Syncing…';
     try {
       const payload = await syncSleeper();
       const snapshots = JSON.parse(payload);
-      const view = document.querySelector('[data-view][aria-current="page"]')?.dataset.view;
-      startDashboard(snapshots, view);
+      dashboard = startDashboard(snapshots, dashboard);
       try {
         sessionStorage.setItem(sessionSnapshotKey, payload);
       } catch (error) {
@@ -1033,9 +1111,12 @@ async function initializeDashboard() {
       console.error('Sleeper sync failed.', error);
       syncStatus.textContent = 'Could not sync with Sleeper. Showing previous data.';
     } finally {
+      syncing = false;
       syncButton.disabled = false;
     }
-  });
+  }
+  syncButton.addEventListener('click', sync);
+  void sync();
 }
 
 initializeDashboard().catch(error => {
