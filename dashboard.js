@@ -1,7 +1,7 @@
 import {
   currentWeekDistribution, currentWeekEventPoints, currentWeekEventRates, currentWeekMoments,
   postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, sampleMatchups, simulateSeason, trialCount,
-} from './simulations.js?v=projected-median';
+} from './simulations.js?v=matchup-expectations';
 
 import {standings as throughWeek13, conditions} from './clinching.js';
 
@@ -61,6 +61,8 @@ function startDashboard(snapshots, initialView) {
   const listenerOptions = {signal};
   const content = document.querySelector('#content');
   const tabs = [...document.querySelectorAll('[data-view]')];
+  const settingsToggle = document.querySelector('#settings-toggle');
+  const settingsDropdown = document.querySelector('#settings-dropdown');
   const teams = new Map(data.teams.map(team => [team.id, team]));
   const name = id => teams.get(id)?.name ?? `Team ${id}`;
   const html = value => String(value).replace(/[&<>"']/g, char => ({
@@ -136,6 +138,8 @@ function startDashboard(snapshots, initialView) {
   }
 
   const currentInputs = data.medianModel.inputs?.[currentWeek];
+  // Older snapshots put completed-game points in weeks, but kept Sleeper's total in the forecast inputs.
+  const currentScores = new Map((currentInputs?.matchups ?? []).map(row => [row.roster_id, row.custom_points ?? row.points]));
   const completedNflTeams = new Set((currentInputs?.schedule ?? [])
     .filter(game => Number(game.week) === currentWeek && game.status === 'complete')
     .flatMap(game => [game.home, game.away]));
@@ -148,6 +152,7 @@ function startDashboard(snapshots, initialView) {
       currentWeekForecast?.byTeam.get(id)?.finalized));
 
   const matchupSimulations = new Map();
+  const selectedMatchups = new Map();
 
   function matchupGames(week) {
     const scheduled = data.playoffModel.schedule[week - data.medianModel.lastScored - 1];
@@ -161,16 +166,16 @@ function startDashboard(snapshots, initialView) {
       <span aria-label="${html(name(card[1].id))}: ${right}%">${right}%</span></div>`;
   }
 
-  function forecastMatchupCard(game, week, results) {
+  function matchupHeader(game, week, results) {
     const forecast = week === currentWeek ? currentWeekForecast?.byTeam : undefined;
     const percent = value => points(value, 1);
     const scores = game.map(row => {
       const finalized = scoreFinalized(week, row.id);
-      const projection = finalized ? row.points : results?.teams.get(row.id)?.score ??
-        forecast?.get(row.id)?.mean ?? projectedLineupTotal(week, row.id);
+      const score = (week === currentWeek ? currentScores.get(row.id) : undefined) ?? row.points;
+      const projection = finalized ? score : forecast?.get(row.id)?.mean ?? projectedLineupTotal(week, row.id);
       return `<div class="current-matchup-team">${teamButton(row.id)}
         <div class="current-matchup-scores">
-          <strong class="current-matchup-score${finalized ? ' is-final' : ''}" title="${finalized ? 'Final score' : 'Current score'}">${points(row.points, 1)}</strong>
+          <strong class="current-matchup-score${finalized ? ' is-final' : ''}" title="${finalized ? 'Final score' : 'Current score'}">${points(score)}</strong>
           <span class="current-matchup-projection" title="Projected final score">${projection == null ? points(null) : `~${points(projection, 1)}`}</span>
         </div></div>`;
     });
@@ -182,8 +187,37 @@ function startDashboard(snapshots, initialView) {
     const median = showMedian ? game.map(({id}) => results.teams.get(id).medianWins) : [];
     const medianRow = showMedian ? probabilityRow('Median probability', percent(median[0] * 100), percent(median[1] * 100), median.map(value =>
       `<span class="probability-track median-track" style="--fill:${value * 100}%"></span>`).join(''), game) : '';
-    return `<article class="card"><div class="current-matchup-teams">${scores.join('')}</div>
-      ${winRow || medianRow ? `<div class="matchup-probabilities">${winRow}${medianRow}</div>` : ''}</article>`;
+    return `<div class="current-matchup-teams">${scores.join('')}</div>
+      ${winRow || medianRow ? `<div class="matchup-probabilities">${winRow}${medianRow}</div>` : ''}`;
+  }
+
+  function lineupPlayerName(playerId) {
+    return playerId && playerId !== '0' ? lineupSnapshot?.players?.[playerId] ?? playerId : '—';
+  }
+
+  function matchupDetail(games, week, results) {
+    const pairs = games.filter(game => game.length === 2);
+    if (!pairs.length) return '';
+    const options = pairs.map(([left, right], index) => [index, `${name(left.id)} vs. ${name(right.id)}`]);
+    const selectedIndex = selectedMatchups.get(week) ?? 0;
+    const selected = pairs[selectedIndex] ? selectedIndex : 0;
+    const game = pairs[selected];
+    const [left, right] = game.map(({id}) => lineupWeeks?.[week]?.teams?.[id] ?? []);
+    const slotCount = Math.max(left.length, right.length);
+    const rows = Array.from({length:slotCount}, (_, index) => {
+      const slot = left[index]?.slot ?? right[index]?.slot;
+      const position = {WRT:'FLEX', WRTQ:'SUPERFLEX'}[slot] ?? slot ?? '—';
+      return `<tr><td>${html(lineupPlayerName(left[index]?.playerId))}</td>
+        <th scope="row"><span>${html(position)}</span></th>
+        <td>${html(lineupPlayerName(right[index]?.playerId))}</td></tr>`;
+    });
+    return `<section class="matchup-detail" aria-label="Matchup details">
+      <div class="matchup-detail-controls">${select('Matchup', 'matchupDetail', options, selected)}</div>
+      <article class="card">
+        ${matchupHeader(game, week, results)}
+        ${slotCount ? `<table class="matchup-lineups" aria-label="Starting lineups: ${html(options[selected][1])}">
+          <tbody>${rows.join('')}</tbody></table>` : '<p>No saved lineups for this matchup.</p>'}
+      </article></section>`;
   }
 
   function matchups() {
@@ -196,8 +230,10 @@ function startDashboard(snapshots, initialView) {
       ${forecast && games.length ? `<button data-run-matchups ${loading ? 'disabled' : ''}>${loading ? 'Simulating…' : 'Run Monte Carlo'}</button>` : ''}</div></div>`;
     const empty = '<p>No matchups available for this selection.</p>';
     if (forecast) return `${heading}${error ? `<p role="status">${html(error)}</p>` : ''}
-      ${games.length ? `<div class="cards current-matchups">${games.map(game => forecastMatchupCard(game, week, results)).join('')}</div>` : empty}
-      ${results ? `<p class="matchup-projected-median">Projected median <strong>${points(results.projectedMedian, 1)}</strong></p>` : ''}`;
+      ${games.length ? `<div class="cards current-matchups">${games.map(game =>
+        `<article class="card">${matchupHeader(game, week, results)}</article>`).join('')}</div>` : empty}
+      ${results ? `<p class="matchup-projected-median">Projected median <strong>${points(results.projectedMedian, 1)}</strong></p>` : ''}
+      ${matchupDetail(games, week, results)}`;
     const finalized = week <= data.medianModel.lastScored;
     const scores = games.flat().map(row => row.points).sort((a, b) => a - b);
     const middle = (scores.length - 1) / 2;
@@ -215,7 +251,8 @@ function startDashboard(snapshots, initialView) {
         return `<div class="result">${teamButton(row.id)}<div class="matchup-score">${trophy}${medianBadge}
           <strong class="matchup-points">${points(row.points)}</strong></div></div>`;
       }).join('')}</article>`).join('')}</div>`
-        : empty}`;
+        : empty}
+      ${matchupDetail(games, week)}`;
   }
 
   function matchupForecast(week) {
@@ -380,7 +417,7 @@ function startDashboard(snapshots, initialView) {
       : `<p>View weekly lineups as they are recorded internally by our system.</p>
       ${savedLineup?.length ? table(columnHeaders(['Slot', 'Player', 'PTS']),
         savedLineup.map(({slot, playerId, actualPoints, pregamePoints}) => {
-          const player = playerId && playerId !== '0' ? lineupSnapshot.players?.[playerId] ?? playerId : '—';
+          const player = lineupPlayerName(playerId);
           return `<tr><td>${html(slot)}</td><td>${html(player)}</td><td>
             <span class="lineup-points"><strong aria-label="Actual points">${actualPoints == null ? '' : points(actualPoints)}</strong>
             <span aria-label="Pregame projection">${pregamePoints ? points(pregamePoints) : '0'}</span></span></td></tr>`;
@@ -605,7 +642,8 @@ function startDashboard(snapshots, initialView) {
       ${!ready ? `<p>${html(currentWeekForecastError ?? 'Simulation requires a complete remaining schedule, lineup projections for every simulated week, and a supported six-team bracket before the playoffs begin.')}</p>`
       : playoffResults ? `<p>Results with future-week variance multiplier set to ${playoffResults.varianceMultiplier}.</p>
         ${simpleTable(['Team','Championship','Bye Qualification','Playoff Qualification','Expected Win Rate'],
-        playoffResults.rows.map(row => [name(row.id), percent(row.champion, postseasonTrialCount), percent(row.bye), percent(row.qualified), percent(row.winRate)]))}
+        playoffResults.rows.map(row => [name(row.id), percent(row.champion, postseasonTrialCount), percent(row.bye),
+          percent(row.qualified), (row.winRate / trialCount).toFixed(3)]))}
         ${probabilityHeatmap({
           title:'Finish probabilities', rows:playoffResults.rows,
           distribution:finishView === 'postseason' ? finishDistributions.postseason : finishDistributions.regular,
@@ -819,8 +857,29 @@ function startDashboard(snapshots, initialView) {
     if (focusSelector) content.querySelector(focusSelector)?.focus();
   }
 
+  function setSettingsOpen(open) {
+    settingsDropdown.hidden = !open;
+    settingsToggle.setAttribute('aria-expanded', String(open));
+  }
+
+  setSettingsOpen(false);
+  settingsToggle.addEventListener('click', () => setSettingsOpen(settingsDropdown.hidden), listenerOptions);
+  document.addEventListener('click', event => {
+    if (!settingsDropdown.hidden && !settingsToggle.contains(event.target) && !settingsDropdown.contains(event.target)) {
+      setSettingsOpen(false);
+    }
+  }, listenerOptions);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !settingsDropdown.hidden) {
+      setSettingsOpen(false);
+      settingsToggle.focus();
+    }
+  }, listenerOptions);
+
   tabs.forEach(tab => tab.addEventListener('click', () => {
     state.view = tab.dataset.view;
+    if (settingsDropdown.contains(tab)) settingsToggle.focus();
+    setSettingsOpen(false);
     render();
   }, listenerOptions));
   content.addEventListener('click', async event => {
@@ -931,7 +990,8 @@ function startDashboard(snapshots, initialView) {
       render('[data-field="finishView"]');
       return;
     }
-    state[field] = Number(event.target.value);
+    if (field === 'matchupDetail') selectedMatchups.set(state.week, Number(event.target.value));
+    else state[field] = Number(event.target.value);
     render(`[data-field="${field}"]`);
   }, listenerOptions);
   window.addEventListener('resize', () => {

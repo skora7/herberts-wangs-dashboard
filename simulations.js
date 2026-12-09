@@ -111,7 +111,7 @@ export function currentWeekDistribution(position, rateTime) {
 export function sampleMatchups(lineups, pairs) {
   const teamIndex = new Map(lineups.map((team, index) => [team.id, index]));
   const matchups = pairs.map(([left, right]) => ({left:teamIndex.get(left), right:teamIndex.get(right), wins:0}));
-  const results = new Map(lineups.map(team => [team.id, {score:0, medianWins:0}]));
+  const results = new Map(lineups.map(team => [team.id, {medianWins:0}]));
   const trials = matchupTrialCount;
   let medianTotal = 0;
   for (let trial = 0; trial < trials; trial++) {
@@ -129,14 +129,10 @@ export function sampleMatchups(lineups, pairs) {
     scores.forEach(({id, score}, index) => {
       const otherMedian = scores[index < middle ? middle : middle - 1].score;
       const result = results.get(id);
-      result.score += score;
       result.medianWins += score === otherMedian ? .5 : Number(score > otherMedian);
     });
   }
-  for (const result of results.values()) {
-    result.score /= 100 * trials;
-    result.medianWins /= trials;
-  }
+  for (const result of results.values()) result.medianWins /= trials;
   const winProbabilities = new Map(matchups.map(({left, wins}) => [lineups[left].id, wins / trials]));
   return {teams:results, winProbabilities, projectedMedian:medianTotal / (100 * trials)};
 }

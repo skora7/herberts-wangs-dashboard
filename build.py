@@ -85,14 +85,6 @@ def starter_scores(row):
         yield player_id, points if points is not None else player_points.get(player_id)
 
 
-def finished_starter_points(row, players, finished_teams):
-    return sum(
-        points or 0
-        for player_id, points in starter_scores(row)
-        if players.get(player_id, {}).get("team") in finished_teams
-    )
-
-
 def current_league():
     league, = yield (f"v1/league/{LEAGUE_ID}",)
     first_season = int(league["season"])
@@ -332,8 +324,6 @@ def build_snapshots():
                 result = {"id": row["roster_id"], "points": matchup_points(row)}
                 if week > last_week:
                     result["points"] = 0
-                elif week == last_week and not current_week_finished and week <= 14:
-                    result["points"] = finished_starter_points(row, players, finished_teams)
                 groups.setdefault(matchup, []).append(result)
         if groups:
             weeks[week] = list(groups.values())

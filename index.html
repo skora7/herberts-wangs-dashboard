@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Dynasty Dashboard</title>
-  <link rel="stylesheet" href="./styles.css?v=clinching">
+  <link rel="stylesheet" href="./styles.css?v=matchup-detail">
 </head>
 <body>
 <main>
@@ -16,6 +16,16 @@
     <div class="eyebrow">Dynasty Dashboard</div>
     <h1 id="league"></h1>
     <p id="season"></p>
+    <div class="header-settings">
+      <button id="settings-toggle" type="button" aria-label="Dashboard settings"
+        aria-expanded="false" aria-controls="settings-dropdown">
+        <span class="settings-icon" aria-hidden="true"></span>
+      </button>
+      <div id="settings-dropdown" hidden>
+        <button type="button" data-view="methodology">Methodology</button>
+        <button type="button" data-view="settings">Advanced Settings</button>
+      </div>
+    </div>
   </header>
   <nav aria-label="Dashboard views">
     <button data-view="standings" aria-current="page">Standings</button>
@@ -24,12 +34,10 @@
     <button data-view="draft">Draft</button>
     <button data-view="playoffs">Playoffs</button>
     <button data-view="clinching">Clinching Scenarios</button>
-    <button data-view="methodology">Methodology</button>
-    <button data-view="settings">Advanced Settings</button>
   </nav>
   <section id="content" aria-label="Dashboard data"></section>
   <footer id="updated"></footer>
 </main>
-<script type="module" src="./dashboard.js?v=clinching"></script>
+<script type="module" src="./dashboard.js?v=matchup-expectations"></script>
 </body>
 </html>
