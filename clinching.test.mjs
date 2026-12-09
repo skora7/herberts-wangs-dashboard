@@ -30,6 +30,23 @@ for (let code=0;code<6561;code++) {
   const kept=[];
   for (let i=0;i<filtered.length;i+=2) kept.push(8*filtered[i]+filtered[i+1]);
   assert.deepEqual(kept.sort((a,b)=>a-b),maximal);
+  // Dynamic programming over actual winning vertices, independent of the
+  // solver's row reductions, bounds and choice among equally small covers.
+  const costs=new Map([[0,0]]);
+  for (const cube of expected) for (const [covered,cost] of [...costs]) {
+    const more=covered|event(cube);
+    costs.set(more,Math.min(costs.get(more)??Infinity,cost+1));
+  }
+  const universe=event(0);
+  const cover=d.reorder(build(1),build(2),[2,0,1],'minimum');
+  assert.equal(cover.length/2,costs.get(universe));
+  let covered=0;
+  for (let i=0;i<cover.length;i+=2) {
+    const cube=8*cover[i]+cover[i+1];
+    assert.ok(expected.includes(cube));
+    covered|=event(cube);
+  }
+  assert.equal(covered,universe);
 }
 console.log('All 6,561 partial truth tables passed.');
 const data=JSON.parse(fs.readFileSync('data/sleeper.json'));

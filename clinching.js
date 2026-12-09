@@ -27,6 +27,94 @@ export function standings(data) {
   return games(14).flat().map(x => teams.get(x.id));
 }
 
+// Each row lists every card covering one required outcome. A singleton
+// forces its card. A card can replace another if it covers all its rows.
+function minimumHittingSet(input) {
+  function reduce(rows,forced) {
+    for (;;) {
+      const singles=new Set(rows.filter(r=>r.length===1).map(r=>r[0]));
+      if (singles.size) {
+        for (const c of singles) forced.push(c);
+        rows=rows.filter(r=>!r.some(c=>singles.has(c)));
+      }
+      const columns=new Map();
+      rows.forEach((row,i)=>row.forEach(c=>{
+        if (!columns.has(c)) columns.set(c,new Set());
+        columns.get(c).add(i);
+      }));
+      const dropped=new Set();
+      for (const [c,incidence] of columns) {
+        let smallest;
+        for (const i of incidence) if (!smallest || rows[i].length<smallest.length) smallest=rows[i];
+        for (const d of smallest) {
+          const other=columns.get(d);
+          if (c===d || other.size<incidence.size || (other.size===incidence.size && c<d)) continue;
+          if ([...incidence].every(i=>other.has(i))) { dropped.add(c); break; }
+        }
+      }
+      if (!dropped.size) return rows;
+      rows=rows.map(r=>r.filter(c=>!dropped.has(c))).sort((a,b)=>a.length-b.length);
+      // Removing columns can also make rows equal or redundant.
+      const index=new Map();
+      rows=rows.filter(row=>{
+        const set=new Set(row);
+        if (row.some(c=>index.get(c)?.some(prev=>prev.every(d=>set.has(d))))) return false;
+        const c=row[0];
+        if (!index.has(c)) index.set(c,[]);
+        index.get(c).push(row);
+        return true;
+      });
+    }
+  }
+  const forced=[];
+  const rows=reduce(input,forced);
+  if (!rows.length) return forced;
+  // Independent components have additive optima.
+  const sets=new Map();
+  function root(c) {
+    const p=sets.get(c);
+    if (p===undefined || p===c) return c;
+    const r=root(p); sets.set(c,r); return r;
+  }
+  for (const row of rows) for (const c of row) sets.set(root(c),root(row[0]));
+  const components=Map.groupBy(rows,r=>root(r[0]));
+  if (components.size>1) {
+    for (const component of components.values()) forced.push(...minimumHittingSet(component));
+    return forced;
+  }
+  // A greedy cover supplies an upper bound. Disjoint rows require
+  // distinct cards and certify a lower bound at every search node.
+  function frequencies(rows) {
+    const counts=new Map();
+    for (const row of rows) for (const c of row) counts.set(c,(counts.get(c)||0)+1);
+    return counts;
+  }
+  let best=[], remaining=rows;
+  while (remaining.length) {
+    const counts=frequencies(remaining);
+    let winner=remaining[0][0];
+    for (const [c,k] of counts) if (k>counts.get(winner)) winner=c;
+    best.push(winner);
+    remaining=remaining.filter(r=>!r.includes(winner));
+  }
+  function search(rest,chosen) {
+    if (!rest.length) { if (chosen.length<best.length) best=chosen; return; }
+    const used=new Set();
+    let lower=chosen.length;
+    for (const row of rest) if (!row.some(c=>used.has(c))) {
+      if (++lower>=best.length) return;
+      for (const c of row) used.add(c);
+    }
+    const counts=frequencies(rest);
+    for (const c of rest[0].slice().sort((a,b)=>counts.get(b)-counts.get(a))) {
+      search(rest.filter(r=>!r.includes(c)),chosen.concat(c));
+      if (best.length===lower) break;
+    }
+  }
+  search(rows,[]);
+  return forced.concat(best);
+}
+
 // A reduced binary decision diagram shares identical suffixes of the
 // feasible outcome tree. 0 is empty, 1 contains every remaining suffix.
 export function diagram(n) {
@@ -184,6 +272,71 @@ export function diagram(n) {
     }
     return out;
   }
+  function minimumCover(y, cards) {
+    const count=cards.length/2, words=Math.ceil(count/32);
+    // Four small lookup tables classify all cards for each outcome byte.
+    const tables=[];
+    for (let shift=0;shift<n;shift+=8) {
+      const patterns=1<<Math.min(8,n-shift);
+      const table=new Uint32Array(patterns*words);
+      for (let p=0;p<patterns;p++) for (let c=0;c<count;c++) {
+        const mask=(cards[2*c]>>>shift)&255, value=(cards[2*c+1]>>>shift)&255;
+        if ((p&mask)===value) table[p*words+(c>>>5)]|=1<<(c%32);
+      }
+      tables.push(table);
+    }
+    function matching(v, output) {
+      const offsets=tables.map((_,j)=>((v>>>(8*j))&255)*words);
+      let size=0;
+      for (let w=0;w<words;w++) {
+        let bits=tables[0][offsets[0]+w];
+        for (let j=1;j<tables.length;j++) bits &= tables[j][offsets[j]+w];
+        if (output) {
+          for (let x=bits;x;x&=x-1) output.push(w*32+31-Math.clz32(x&-x));
+        } else {
+          bits-=(bits>>>1)&0x55555555;
+          bits=(bits&0x33333333)+((bits>>>2)&0x33333333);
+          size+=Math.imul((bits+(bits>>>4))&0x0f0f0f0f,0x01010101)>>>24;
+        }
+      }
+      return size;
+    }
+    const buckets=Array.from({length:count+1},()=>[]);
+    function gather(v,i,point) {
+      if (!v) return;
+      if (i===n) { buckets[matching(point)].push(point); return; }
+      gather(child(v,i,0),i+1,point);
+      gather(child(v,i,1),i+1,point|(1<<i));
+    }
+    gather(y,0,0);
+    const rows=[];
+    function makeCube(mask,point) {
+      let cube=1;
+      for (let i=n-1;i>=0;i--) if (mask&(1<<i))
+        cube=point&(1<<i)?node(i,0,cube):node(i,cube,0);
+      return cube;
+    }
+    // Every point satisfying all cards of an earlier row gives a weaker
+    // constraint. Their intersection is itself a cube, indexed in a BDD.
+    let redundant=0;
+    for (const bucket of buckets) for (const point of bucket) {
+      let v=redundant;
+      while (v>1) v=(point&(1<<level[v]))?high[v]:low[v];
+      if (v) continue;
+      const row=[];
+      matching(point,row);
+      if (!row.length) throw Error('A winning outcome has no scenario.');
+      rows.push(row);
+      let mask=0;
+      for (const c of row) mask|=cards[2*c];
+      redundant=union(redundant,makeCube(mask,point));
+    }
+    const selected=minimumHittingSet(rows);
+    let covered=0;
+    for (const c of selected) covered=union(covered,makeCube(cards[2*c],cards[2*c+1]));
+    if (possible(y,covered)) throw Error('The selected cover missed a winning outcome.');
+    return selected.flatMap(c=>[cards[2*c],cards[2*c+1]]);
+  }
   function reorder(y,z,order,filter=false) {
     const next=diagram(n), memo=new Map(), restrictions=new Map();
     function restrict(v,i,x) {
@@ -206,9 +359,13 @@ export function diagram(n) {
     const a=build(y,0), b=build(z,0);
     restrictions.clear(); memo.clear();
     const list=next.primes(a,b);
-    return (filter?next.maximal(a,list):list).map(x=>order.reduce((r,j,i)=>r|(((x>>i)&1)<<j),0));
+    let cards=filter ? next.maximal(a,list) : list;
+    if (filter==='minimum' && cards.length>2) {
+      cards=next.minimumCover(a,cards);
+    }
+    return cards.map(x=>order.reduce((r,j,i)=>r|(((x>>i)&1)<<j),0));
   }
-  return {node,primes,reorder,maximal};
+  return {node,primes,reorder,maximal,minimumCover};
 
 }
 
@@ -266,7 +423,7 @@ export function solve(teams,id) {
     order.push(3*p,3*p+1,3*p+2);
     for (const j of [2*p,2*p+1]) if (j!==t) order.push(18+rivals.indexOf(j));
   }
-  return reorder(y,z,order,true);
+  return reorder(y,z,order,'minimum');
 }
 
 export function conditions(teams,id,mask,value) {
@@ -280,7 +437,7 @@ export function conditions(teams,id,mask,value) {
       const [a,b]=yes?[rival,target]:[target,rival];
       const gap=b.pf-a.pf;
       lines.push(gap<0
-        ? `${b.name} outscores ${a.name} by less than ${(-gap/100).toFixed(2)} points, or scores the same or fewer.`
+        ? `${b.name} does not outscore ${a.name} by ${(-gap/100).toFixed(2)} points.`
         : `${a.name} outscores ${b.name}${gap?' by more than '+(gap/100).toFixed(2)+' points':''}.`);
     } else if (i%3===0) {
       lines.push(`${teams[yes?j:j+1].name} beats ${teams[yes?j+1:j].name} head-to-head.`);

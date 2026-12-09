@@ -70,7 +70,6 @@
     .matchup-badge.trophy { grid-column:1; }
     .matchup-badge.median-badge { grid-column:2; }
     .matchup-points { grid-area:1 / 3; text-align:right; white-space:nowrap; }
-    .matchup-score.projected-score { grid-template-columns:repeat(2, 1.5rem) 7ch; color:var(--muted); }
     .current-matchups { grid-template-columns:repeat(auto-fit,minmax(min(100%,344px),1fr)); }
     .matchup-projected-median { margin:20px 0 0; font-size:1.3rem; }
     .matchup-projected-median strong { margin-left:.35em; color:#f2f6ed; font-variant-numeric:tabular-nums; }

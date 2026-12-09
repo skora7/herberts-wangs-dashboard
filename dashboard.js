@@ -147,9 +147,12 @@ function startDashboard(snapshots, initialView) {
     (week === currentWeek && (data.currentWeekFinished || finalizedTeams.has(id) ||
       currentWeekForecast?.byTeam.get(id)?.finalized));
 
-  let matchupResults;
-  let matchupLoading = false;
-  let matchupError;
+  const matchupSimulations = new Map();
+
+  function matchupGames(week) {
+    const scheduled = data.playoffModel.schedule[week - data.medianModel.lastScored - 1];
+    return data.weeks[week] ?? scheduled?.map(game => game.map(id => ({id, points:0}))) ?? [];
+  }
 
   function probabilityRow(label, left, right, bars, card) {
     return `<div class="matchup-probability" role="group" aria-label="${label}">
@@ -158,25 +161,25 @@ function startDashboard(snapshots, initialView) {
       <span aria-label="${html(name(card[1].id))}: ${right}%">${right}%</span></div>`;
   }
 
-  function currentMatchupCard(game) {
-    const matchFinal = game.length === 2 && game.every(({id}) => scoreFinalized(currentWeek, id));
-    const percent = value => points(value, matchFinal && (value === 0 || value === 100) ? 0 : 1);
+  function forecastMatchupCard(game, week, results) {
+    const forecast = week === currentWeek ? currentWeekForecast?.byTeam : undefined;
+    const percent = value => points(value, 1);
     const scores = game.map(row => {
-      const finalized = scoreFinalized(currentWeek, row.id);
-      const projection = finalized ? row.points : matchupResults?.teams.get(row.id)?.score ??
-        currentWeekForecast?.byTeam.get(row.id)?.mean ?? projectedLineupTotal(currentWeek, row.id);
+      const finalized = scoreFinalized(week, row.id);
+      const projection = finalized ? row.points : results?.teams.get(row.id)?.score ??
+        forecast?.get(row.id)?.mean ?? projectedLineupTotal(week, row.id);
       return `<div class="current-matchup-team">${teamButton(row.id)}
         <div class="current-matchup-scores">
           <strong class="current-matchup-score${finalized ? ' is-final' : ''}" title="${finalized ? 'Final score' : 'Current score'}">${points(row.points, 1)}</strong>
           <span class="current-matchup-projection" title="Projected final score">${projection == null ? points(null) : `~${points(projection, 1)}`}</span>
         </div></div>`;
     });
-    const win = matchupResults?.winProbabilities.get(game[0]?.id);
+    const win = results?.winProbabilities.get(game[0]?.id);
     const leftWinTenths = Math.round(win * 1000);
     const winRow = win == null ? '' : probabilityRow('Win probability', percent(leftWinTenths / 10), percent((1000 - leftWinTenths) / 10),
       `<span class="probability-track win-track${win > .5 ? ' favorite-left' : ''}" style="--fill:${win * 100}%"></span>`, game);
-    const showMedian = matchupResults && data.playoffModel.medianGame && currentWeek < data.medianModel.playoffStart && game.length === 2;
-    const median = showMedian ? game.map(({id}) => matchupResults.teams.get(id).medianWins) : [];
+    const showMedian = results && data.playoffModel.medianGame && week < data.medianModel.playoffStart && game.length === 2;
+    const median = showMedian ? game.map(({id}) => results.teams.get(id).medianWins) : [];
     const medianRow = showMedian ? probabilityRow('Median probability', percent(median[0] * 100), percent(median[1] * 100), median.map(value =>
       `<span class="probability-track median-track" style="--fill:${value * 100}%"></span>`).join(''), game) : '';
     return `<article class="card"><div class="current-matchup-teams">${scores.join('')}</div>
@@ -185,17 +188,16 @@ function startDashboard(snapshots, initialView) {
 
   function matchups() {
     const {week} = state;
-    const future = week > currentWeek;
-    const scheduled = data.playoffModel.schedule[week - data.medianModel.lastScored - 1];
-    const games = data.weeks[week] ?? scheduled?.map(game => game.map(id => ({id, points:0}))) ?? [];
-    const current = week === currentWeek;
+    const games = matchupGames(week);
+    const forecast = week >= currentWeek;
+    const {results, loading, error} = matchupSimulations.get(week) ?? {};
     const heading = `<div class="heading"><div><h2>Matchups</h2><p>Browse weekly scores by team.</p></div>
       <div class="filters">${select('Week','week', matchupWeeks.map(week => [week, `Week ${week}`]), state.week)}
-      ${current && games.length ? `<button data-run-matchups ${matchupLoading ? 'disabled' : ''}>${matchupLoading ? 'Simulating…' : 'Run Monte Carlo'}</button>` : ''}</div></div>`;
+      ${forecast && games.length ? `<button data-run-matchups ${loading ? 'disabled' : ''}>${loading ? 'Simulating…' : 'Run Monte Carlo'}</button>` : ''}</div></div>`;
     const empty = '<p>No matchups available for this selection.</p>';
-    if (current) return `${heading}${matchupError ? `<p role="status">${html(matchupError)}</p>` : ''}
-      ${games.length ? `<div class="cards current-matchups">${games.map(currentMatchupCard).join('')}</div>` : empty}
-      ${matchupResults ? `<p class="matchup-projected-median">Projected median <strong>${points(matchupResults.projectedMedian, 1)}</strong></p>` : ''}`;
+    if (forecast) return `${heading}${error ? `<p role="status">${html(error)}</p>` : ''}
+      ${games.length ? `<div class="cards current-matchups">${games.map(game => forecastMatchupCard(game, week, results)).join('')}</div>` : empty}
+      ${results ? `<p class="matchup-projected-median">Projected median <strong>${points(results.projectedMedian, 1)}</strong></p>` : ''}`;
     const finalized = week <= data.medianModel.lastScored;
     const scores = games.flat().map(row => row.points).sort((a, b) => a - b);
     const middle = (scores.length - 1) / 2;
@@ -210,11 +212,8 @@ function startDashboard(snapshots, initialView) {
         const trophy = headToHeadWin ? '<span class="matchup-badge trophy" role="img" aria-label="Head-to-head win" title="Head-to-head win">🏆</span>' : '';
         const medianBadge = median !== null && row.points > median
           ? '<span class="matchup-badge median-badge" role="img" aria-label="Median win" title="Median win">M</span>' : '';
-        const total = future ? projectedLineupTotal(week, row.id) : null;
-        const score = future
-          ? `<span class="matchup-points" title="${total == null ? 'Projection unavailable' : 'Projected score'}">${total == null ? points(null) : `~${points(total)}`}</span>`
-          : `<strong class="matchup-points">${points(row.points)}</strong>`;
-        return `<div class="result">${teamButton(row.id)}<div class="matchup-score${future ? ' projected-score' : ''}">${trophy}${medianBadge}${score}</div></div>`;
+        return `<div class="result">${teamButton(row.id)}<div class="matchup-score">${trophy}${medianBadge}
+          <strong class="matchup-points">${points(row.points)}</strong></div></div>`;
       }).join('')}</article>`).join('')}</div>`
         : empty}`;
   }
@@ -226,6 +225,16 @@ function startDashboard(snapshots, initialView) {
     if (week <= lastScored) {
       lineups = (data.weeks[week] ?? []).flat().map(row => ({id:row.id, fixed:row.points, mean:row.points, events:[]}));
       final = true;
+    } else if (week > currentWeek) {
+      final = false;
+      lineups = [...teams.keys()].map(id => {
+        const mean = projectedLineupTotal(week, id);
+        if (!Number.isFinite(mean)) throw Error(`Saved lineup projections unavailable for ${name(id)}.`);
+        const events = lineupWeeks[week].teams[id].flatMap(({playerId, projectedPoints}) =>
+          playerId && playerId !== '0' && projectedPoints != null
+            ? projectCurrentWeekPlayer(players[playerId]?.[1], projectedPoints, 1).events : []);
+        return {id, fixed:0, mean, events};
+      });
     } else {
       const snapshot = inputs?.[week];
       if (!snapshot) throw Error('Matchup forecast inputs are unavailable. Sync Data to refresh them.');
@@ -283,12 +292,12 @@ function startDashboard(snapshots, initialView) {
     }
   }
 
-  function runMatchupForecast() {
-    if (currentWeekForecastError) throw Error(currentWeekForecastError);
-    const {lineups, byTeam} = currentWeekForecast ?? matchupForecast(currentWeek);
+  function runMatchupForecast(week) {
+    if (week === currentWeek && currentWeekForecastError) throw Error(currentWeekForecastError);
+    const forecast = week === currentWeek ? currentWeekForecast : undefined;
+    const {lineups, byTeam} = forecast ?? matchupForecast(week);
     if (lineups.length % 2) throw Error('An even number of league teams is required.');
-    const scheduled = data.playoffModel.schedule[currentWeek - data.medianModel.lastScored - 1];
-    const pairs = data.weeks[currentWeek]?.map(game => game.map(row => row.id)) ?? scheduled ?? [];
+    const pairs = matchupGames(week).map(game => game.map(row => row.id));
     return sampleMatchups(lineups, pairs.filter(pair => pair.length === 2 && pair.every(id => byTeam.has(id))));
   }
 
@@ -776,8 +785,8 @@ function startDashboard(snapshots, initialView) {
       cards.push(`<article class="card"><div class="eyebrow">Scenario ${(i+1).toLocaleString()}</div>
         <ul>${lines.map(line=>'<li>'+html(line)+'</li>').join('')}</ul></article>`);
     }
-    return intro+`<p>Cards covered by a single broader scenario are hidden. Cards covering exactly the same outcomes are kept.</p>
-      <div class="heading scenario-pages"><div role="status"><strong>${count.toLocaleString()} scenarios</strong> · Fewest conditions first</div>
+    return intro+`<p>These cards cover every feasible way to clinch. This is the smallest possible number of cards.</p>
+      <div class="heading scenario-pages"><div role="status"><strong>${count.toLocaleString()} scenarios in the minimum cover</strong> · Fewest conditions first</div>
       <div class="filters"><button data-page="${page-1}" ${page?'':'disabled'}>Previous</button>
       <label>Page of ${pages.toLocaleString()}<input type="number" min="1" max="${pages}" value="${page+1}" data-jump></label>
       <button data-page="${page+1}" ${page+1===pages?'disabled':''}>Next</button></div></div>
@@ -834,17 +843,22 @@ function startDashboard(snapshots, initialView) {
     }
     const {sort, team} = button.dataset;
     if (button.hasAttribute('data-run-matchups')) {
-      matchupLoading = true;
-      matchupError = undefined;
+      const {week} = state;
+      const simulation = matchupSimulations.get(week) ?? {};
+      if (simulation.loading) return;
+      simulation.loading = true;
+      simulation.error = undefined;
+      matchupSimulations.set(week, simulation);
       render();
       await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      if (signal.aborted) return;
       try {
-        matchupResults = runMatchupForecast();
+        simulation.results = runMatchupForecast(week);
       } catch (error) {
-        matchupError = error.message;
+        simulation.error = error.message;
       }
-      matchupLoading = false;
-      if (state.view === 'matchups' && state.week === currentWeek) render('[data-run-matchups]');
+      simulation.loading = false;
+      if (state.view === 'matchups' && state.week === week) render('[data-run-matchups]');
     } else if (button.hasAttribute('data-run-playoffs')) {
       button.disabled = true;
       const spinner = content.querySelector('.simulation-spinner');
