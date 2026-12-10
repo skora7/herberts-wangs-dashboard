@@ -1,5 +1,4 @@
 // Coordinates 0..17 are (H2H, median A, median B) per game.
-// 18..28 indicate rivals finishing ahead of the selected team on PF.
 export function standings(data) {
   if (!(data.currentWeek > 13 || (data.currentWeek === 13 && data.currentWeekFinished)))
     throw Error('Week 13 is still in progress. Sync Data after it finishes.');
@@ -369,37 +368,45 @@ export function diagram(n) {
 
 }
 
-export function solve(teams,id) {
-  const t=teams.findIndex(x=>x.id===id);
+export const targets = [
+  {label:'Playoff clinching', rank:6, elimination:false},
+  {label:'Playoff elimination', rank:6, elimination:true},
+  {label:'Bye clinching', rank:2, elimination:false},
+  {label:'Bye elimination', rank:2, elimination:true},
+];
+
+export function solve(teams,id,targetIndex=0) {
+  const t=teams.findIndex(team=>team.id===id);
   if (t<0) throw Error('Unknown team');
-  const {node,reorder}=diagram(29);
-  const pf=teams.map(x=>x.pf), wins=teams.map(x=>x.wins);
-  const rivals=teams.map((_,i)=>i).filter(i=>i!==t);
-  const above=new Int32Array(12), final=wins.slice();
+  const {rank,elimination}=targets[targetIndex];
+  const {node,primes,maximal,minimumCover}=diagram(18);
+  const wins=teams.map(team=>team.wins), final=wins.slice();
   function finish(top) {
-    // Relative to t's score (zero), rival i must be above or below
-    // pf[t]-pf[i]. An upper bound propagates down the score order,
-    // a lower bound up. Strict feasibility iff no such bounds cross.
-    for (let i=0;i<12;i++) {
-      const opponent=i^1;
-      const won=final[i]-wins[i]-((top>>i)&1);
-      above[i]=(top>>i&1 ? 0 : top) | (won ? 0 : 1<<opponent);
+    const targetTop=(top>>t)&1;
+    const wonGame=final[t]-wins[t]-targetTop;
+    let ahead=0;
+    for (let i=0;i<teams.length;i++) {
+      if (i===t) continue;
+      if (final[i]!==final[t]) {
+        if (final[i]>final[t]) ahead++;
+        continue;
+      }
+      const rivalTop=(top>>i)&1;
+      const opponent=i===(t^1);
+      // At the best rank, only rivals forced above us in weekly score
+      // with at least our starting PF must win a tied record. Place all
+      // such weekly scores just above ours, and every other rival far below.
+      // Reversing this construction attains the worst rank simultaneously.
+      if (elimination) {
+        const mustOutscore=rivalTop>targetTop || (opponent && !wonGame);
+        if (mustOutscore && teams[i].pf>=teams[t].pf) ahead++;
+      } else {
+        const mustUnderscore=rivalTop<targetTop || (opponent && wonGame);
+        if (!mustUnderscore || teams[i].pf>teams[t].pf) ahead++;
+      }
     }
-    let count=0;
-    for (const i of rivals) if (final[i]>final[t]) count++;
-    // Include t as both a lower and upper bound of zero.
-    const conflicts=new Int32Array(12);
-    for (let i=0;i<12;i++) for (let j=0;j<12;j++)
-      if ((above[i]>>j&1) && pf[i]<=pf[j]) conflicts[i]|=1<<j;
-    function visit(k,lower,upper,rank) {
-      if (k===11) return rank<6 ? [1,0] : [0,1];
-      const i=rivals[k], bit=1<<i;
-      const a=lower&bit ? [0,0] : visit(k+1,lower,upper|bit,rank);
-      const b=conflicts[i]&upper ? [0,0] :
-        visit(k+1,lower|conflicts[i],upper,rank+Number(final[i]===final[t]));
-      return [node(18+k,a[0],b[0]),node(18+k,a[1],b[1])];
-    }
-    return visit(0,conflicts[t],1<<t,count);
+    const guaranteed=elimination ? ahead>=rank : ahead<rank;
+    return guaranteed ? [1,0] : [0,1];
   }
   function games(i,top,left,h=0,m=0) {
     if (left<0 || left>12-2*Math.floor(i/3)-(i%3===2?1:0)) return [0,0];
@@ -417,29 +424,16 @@ export function solve(teams,id) {
     return [node(i,a[0],b[0]),node(i,a[1],b[1])];
   }
   const [y,z]=games(0,0,6);
-  const order=[];
-  const pairs=[0,1,2,3,4,5].sort((a,b)=>Number(b===(t>>1))-Number(a===(t>>1)));
-  for (const p of pairs) {
-    order.push(3*p,3*p+1,3*p+2);
-    for (const j of [2*p,2*p+1]) if (j!==t) order.push(18+rivals.indexOf(j));
-  }
-  return reorder(y,z,order,'minimum');
+  const candidates=maximal(y,primes(y,z));
+  return candidates.length>2 ? minimumCover(y,candidates) : candidates;
 }
 
 export function conditions(teams,id,mask,value) {
-  const target=teams.find(x=>x.id===id), rivals=teams.filter(x=>x!==target);
   const lines=[];
-  for (let i=0;i<29;i++) {
+  for (let i=0;i<18;i++) {
     if (!(mask & (1<<i))) continue;
     const yes=value & (1<<i), j=2*Math.floor(i/3);
-    if (i>=18) {
-      const rival=rivals[i-18];
-      const [a,b]=yes?[rival,target]:[target,rival];
-      const gap=b.pf-a.pf;
-      lines.push(gap<0
-        ? `${b.name} does not outscore ${a.name} by ${(-gap/100).toFixed(2)} points.`
-        : `${a.name} outscores ${b.name}${gap?' by more than '+(gap/100).toFixed(2)+' points':''}.`);
-    } else if (i%3===0) {
+    if (i%3===0) {
       lines.push(`${teams[yes?j:j+1].name} beats ${teams[yes?j+1:j].name} head-to-head.`);
     } else {
       lines.push(`${teams[j+i%3-1].name} scores ${yes?'above':'below'} the league median.`);
@@ -449,9 +443,9 @@ export function conditions(teams,id,mask,value) {
 }
 
 if (typeof WorkerGlobalScope!=='undefined' && self instanceof WorkerGlobalScope) {
-  self.onmessage=({data:{teams,id}})=>{
+  self.onmessage=({data:{teams,id,targetIndex}})=>{
     try {
-      const list=solve(teams,id);
+      const list=solve(teams,id,targetIndex);
       const buckets=Array.from({length:30},()=>[]);
       for (let i=0;i<list.length;i+=2) {
         let size=0;

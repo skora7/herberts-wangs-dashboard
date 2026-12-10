@@ -108,6 +108,35 @@ export function currentWeekDistribution(position, rateTime) {
   return {firstScore, probabilities};
 }
 
+// Lineups follow the solver's six ordered Week 14 pairs. A tied comparison
+// satisfies neither strict literal, but other comparisons still count.
+export function sampleScenarioProbabilities(lineups, cards) {
+  if (lineups.length !== 12) throw Error('All 12 Week 14 lineups are required.');
+  const hits = new Uint32Array(cards.length / 2);
+  const scores = new Int32Array(12), sorted = new Int32Array(12);
+  for (let trial = 0; trial < trialCount; trial++) {
+    for (let i = 0; i < 12; i++) scores[i] = sampleCurrentWeekScore(lineups[i]);
+    sorted.set(scores);
+    sorted.sort();
+    const twiceMedian = sorted[5] + sorted[6];
+    let wins = 0, ties = 0;
+    for (let game = 0; game < 6; game++) {
+      const a = scores[2*game], b = scores[2*game+1], bit = 1 << (3*game);
+      if (a > b) wins |= bit;
+      if (a === b) ties |= bit;
+      if (2*a > twiceMedian) wins |= bit << 1;
+      if (2*a === twiceMedian) ties |= bit << 1;
+      if (2*b > twiceMedian) wins |= bit << 2;
+      if (2*b === twiceMedian) ties |= bit << 2;
+    }
+    for (let card = 0; card < hits.length; card++) {
+      const mask = cards[2*card];
+      if (!(ties & mask) && (wins & mask) === cards[2*card+1]) hits[card]++;
+    }
+  }
+  return Float64Array.from(hits, count => count / trialCount);
+}
+
 export function sampleMatchups(lineups, pairs) {
   const teamIndex = new Map(lineups.map((team, index) => [team.id, index]));
   const matchups = pairs.map(([left, right]) => ({left:teamIndex.get(left), right:teamIndex.get(right), wins:0}));
@@ -276,7 +305,14 @@ export function simulateSeason({leagueTeams, weeklyGames, playoffMeans, pairingM
 if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
   self.onmessage = ({data:{view, input}}) => {
     try {
-      const results = view === 'matchups' ? sampleMatchups(input.lineups, input.pairs) : simulateSeason(input);
+      let results;
+      switch (view) {
+        case 'scenarios': results = sampleScenarioProbabilities(input.lineups, input.cards); break;
+        case 'matchups': results = sampleMatchups(input.lineups, input.pairs); break;
+        case 'draft':
+        case 'playoffs': results = simulateSeason(input); break;
+        default: throw Error('Unrecognized simulation. Refresh the dashboard and try again.');
+      }
       self.postMessage({results});
     } catch (error) {
       self.postMessage({error:error.message});

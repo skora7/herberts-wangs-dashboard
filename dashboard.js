@@ -1,9 +1,9 @@
 import {
   currentWeekDistribution, currentWeekEventPoints, currentWeekEventRates, currentWeekMoments,
   postseasonsPerTrial, postseasonTrialCount, projectCurrentWeekPlayer, trialCount,
-} from './simulations.js?v=automatic-runs';
+} from './simulations.js?v=scenario-probabilities';
 
-import {standings as throughWeek13, conditions} from './clinching.js';
+import {standings as throughWeek13, conditions, targets} from './clinching.js';
 
 const sessionSnapshotKey = 'dashboard-builder-snapshots-v1';
 const lastRegularSeasonWeek = 14;
@@ -39,7 +39,7 @@ async function syncSleeper() {
 }
 
 async function runMonteCarlo(view, input, signal) {
-  const worker = new Worker('./simulations.js?v=automatic-runs', {type:'module'});
+  const worker = new Worker('./simulations.js?v=scenario-probabilities', {type:'module'});
   let abort;
   try {
     return await new Promise((resolve, reject) => {
@@ -824,15 +824,17 @@ function startDashboard(snapshots, previous) {
         </section></div>`;
   }
 
-  let field, worker, results, problem, page=0;
-  const perPage=24;
+  let field, worker, results, problem, probabilityJob, probabilities, probabilityError;
+  const cardLimit=100;
   state.clinchTeam=teamOptions[0][0];
+  state.clinchTarget=previous?.state.clinchTarget ?? 0;
   try { field=throughWeek13(data); } catch (error) { problem=error.message; }
   function resetSearch() {
     worker?.terminate();
     worker=results=undefined;
     if (field) problem=undefined;
-    page=0;
+    probabilityJob?.abort();
+    probabilityJob=probabilities=probabilityError=undefined;
   }
   signal.addEventListener('abort',resetSearch);
   function runSearch() {
@@ -849,34 +851,70 @@ function startDashboard(snapshots, previous) {
       job=worker=new Worker('./clinching.js',{type:'module'});
       job.onmessage=event=>finish(event.data);
       job.onerror=()=>finish({error:'Search interrupted. Please retry or choose another team.'});
-      job.postMessage({teams:field,id:state.clinchTeam});
+      job.postMessage({teams:field,id:state.clinchTeam,targetIndex:state.clinchTarget});
     } catch (error) { finish({error:error.message}); }
   }
+  async function simulateCardProbabilities() {
+    if (probabilityJob || !results?.length) return;
+    const job=probabilityJob=new AbortController();
+    probabilityError=undefined;
+    render();
+    try {
+      const {lineups}=matchupSimulationInput(lastRegularSeasonWeek);
+      const byTeam=new Map(lineups.map(lineup=>[lineup.id,lineup]));
+      const input={lineups:field.map(team=>byTeam.get(team.id)),cards:results.slice(0,2*cardLimit)};
+      const values=await runMonteCarlo('scenarios',input,job.signal);
+      if (!job.signal.aborted) probabilities=values;
+    } catch (error) {
+      if (!job.signal.aborted) probabilityError=error.message;
+    } finally {
+      if (probabilityJob===job) {
+        probabilityJob=undefined;
+        if (state.view==='clinching') render('[data-probabilities]');
+      }
+    }
+  }
+
+  function probabilityRing(probability,elimination) {
+    if (probability==null) return '';
+    const favorability=elimination?1-probability:probability;
+    const hue=120*favorability, lightness=65-17*favorability**3;
+    const pct=Math.round(100*probability);
+    return `<span class="probability-ring" role="img" aria-label="${pct}% simulated probability"
+      style="--arc:${360*probability}deg;--ink:hsl(${hue} 75% ${lightness}%)">
+      <span>${pct}<small>%</small></span></span>`;
+  }
+
   function clinching() {
+    const {elimination,rank}=targets[state.clinchTarget];
+    const outcome=rank===2?'a first-round bye':'the playoffs';
+    const action=elimination?'guarantee elimination':'clinch';
     const team=field?.find(x=>x.id===state.clinchTeam);
-    const count=results?.length/2, pages=Math.ceil(count/perPage);
-    const heading=`<div class="heading"><div><div class="eyebrow">Week 14 · Top six</div>
+    const count=results?.length/2;
+    const heading=`<div class="heading"><div><div class="eyebrow">Week 14 · Top ${rank===2?'two':'six'}</div>
       <h2>Clinching Scenarios</h2></div><div class="filters">
       ${select('Team','clinchTeam',teamOptions,state.clinchTeam)}
+      ${select('Scenario','clinchTarget',targets.map((target,index)=>[index,target.label]),state.clinchTarget)}
       <button data-search ${field?'':'disabled'}>${worker?'Cancel':'Run'}</button></div></div>`;
     if (!team) return heading+'<p>'+html(problem)+'</p>';
     const intro=heading+`<p>Through Week 13 · ${html(team.name)} · ${team.wins} wins · ${points(team.pf/100)} PF</p>
-      <p>Meet every condition on any one card to clinch. All margins refer to Week 14 scores.
-      Scores are uncapped. Head-to-head, median and final PF ties are excluded.</p>`;
+      <p>Meet every condition on any one card to ${action}. Only guarantees based on Week 14 head-to-head and median results are shown.
+      Outcomes that depend on final PF margins are excluded. Scores are uncapped. Head-to-head, median and final PF ties are excluded.</p>`;
     if (!results) return intro+`<p role="status">${html(problem || (worker?'Searching all feasible outcomes…':'Choose a team and click Run.'))}</p>`;
-    if (!count) return intro+'<h3 role="status">Eliminated · No feasible path to the playoffs.</h3>';
-    if (!results[0]) return intro+'<article class="card"><h3>Already clinched</h3>No Week 14 conditions are required.</article>';
+    if (!count) return intro+`<h3 role="status">No head-to-head and median results alone guarantee ${elimination?'elimination from contention for':'clinching'} ${outcome}.</h3>`;
     const cards=[];
-    for (let i=page*perPage;i<Math.min(count,(page+1)*perPage);i++) {
+    for (let i=0;i<Math.min(count,cardLimit);i++) {
       const lines=conditions(field,team.id,results[2*i],results[2*i+1]);
-      cards.push(`<article class="card"><div class="eyebrow">Scenario ${(i+1).toLocaleString()}</div>
-        <ul>${lines.map(line=>'<li>'+html(line)+'</li>').join('')}</ul></article>`);
+      const detail=lines.length ? `<div class="eyebrow">Scenario ${i+1}</div>
+        <ul>${lines.map(line=>'<li>'+html(line)+'</li>').join('')}</ul>`
+        : `<h3>Already ${elimination?'eliminated from contention for':'clinched'} ${outcome}</h3>No Week 14 conditions are required.`;
+      cards.push(`<article class="card"><div>${detail}</div>${probabilityRing(probabilities?.[i],elimination)}</article>`);
     }
-    return intro+`<p>These cards cover every feasible way to clinch. This is the smallest possible number of cards.</p>
-      <div class="heading scenario-pages"><div role="status"><strong>${count.toLocaleString()} scenarios in the minimum cover</strong> · Fewest conditions first</div>
-      <div class="filters"><button data-page="${page-1}" ${page?'':'disabled'}>Previous</button>
-      <label>Page of ${pages.toLocaleString()}<input type="number" min="1" max="${pages}" value="${page+1}" data-jump></label>
-      <button data-page="${page+1}" ${page+1===pages?'disabled':''}>Next</button></div></div>
+    return intro+`<p>These cards cover every way to ${action} using head-to-head and median results alone. This is the smallest possible number of cards.</p>
+      <div class="heading scenario-actions"><div role="status"><strong>${count.toLocaleString()} ${count===1?'scenario':'scenarios'} in the minimum cover</strong> · Fewest conditions first${count>cardLimit?' · Showing the first 100':''}</div>
+      <div class="probability-controls"><button data-probabilities ${probabilityJob?'disabled':''}>${probabilityJob?'Simulating…':'Simulate probabilities'}</button>
+      <small><i>The sum of probabilities is an upper bound on the overall probability of at least one displayed card occurring.</i></small>
+      ${probabilityError?`<p role="alert">${html(probabilityError)}</p>`:''}</div></div>
       <div class="cards scenarios">${cards.join('')}</div>`;
   }
 
@@ -993,9 +1031,8 @@ function startDashboard(snapshots, previous) {
       render('[data-search]');
       return;
     }
-    if (button.hasAttribute('data-page')) {
-      page=Number(button.dataset.page);
-      render();
+    if (button.hasAttribute('data-probabilities')) {
+      void simulateCardProbabilities();
       return;
     }
     if (button.dataset.teamSection) {
@@ -1038,13 +1075,8 @@ function startDashboard(snapshots, previous) {
     invalidateSeasonSimulations();
   }, listenerOptions);
   content.addEventListener('change', event => {
-    if (event.target.hasAttribute('data-jump')) {
-      if (event.target.value && event.target.validity.valid) page=event.target.valueAsNumber-1;
-      render();
-      return;
-    }
     const {field} = event.target.dataset;
-    if (field==='clinchTeam') resetSearch();
+    if (field==='clinchTeam' || field==='clinchTarget') resetSearch();
     if (!field) return;
     if (field === 'championshipReseeding') {
       championshipReseeding = event.target.value;

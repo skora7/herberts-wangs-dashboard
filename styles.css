@@ -59,9 +59,17 @@
     .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr)); gap:12px; }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:15px; }
     [data-search] { background:var(--lime); color:var(--bg); font-weight:700; }
-    .scenario-pages, #content > p + article.card, #content > p + h3 { margin-top:20px; }
-    .scenario-pages input { background:var(--panel); color:inherit; border:1px solid var(--line); border-radius:9px; padding:10px; width:7rem; font:inherit; }
-    .scenario-pages button:disabled, [data-search]:disabled { opacity:.45; cursor:default; }
+    .scenario-actions, #content > p + article.card, #content > p + h3 { margin-top:20px; }
+    .probability-controls { display:grid; justify-items:start; gap:4px; max-width:34ch; }
+    .probability-controls small { color:var(--muted); font-size:.75rem; }
+    .scenario-actions button:disabled, [data-search]:disabled { opacity:.45; cursor:default; }
+    .scenarios .card { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+    .probability-ring { display:grid; flex:none; place-items:center; width:4rem; height:4rem;
+      color:var(--ink); border-radius:50%; background:conic-gradient(var(--ink) 0 var(--arc), var(--line) var(--arc) 360deg); }
+    .probability-ring > span { display:flex; align-items:baseline; justify-content:center; align-self:center;
+      width:calc(100% - 10px); line-height:calc(4rem - 10px); border-radius:50%; background:var(--panel);
+      font-family:"Cooper Black",Georgia,serif; font-weight:900; font-size:1.35rem; letter-spacing:-.055em; }
+    .probability-ring small { font:700 .65rem Georgia,serif; margin-left:1px; }
     .scenarios ul { padding-left:1.2rem; margin:10px 0 0; }
     .scenarios li + li { margin-top:7px; }
     .scenarios li::marker { color:var(--lime); }

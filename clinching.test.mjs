@@ -58,37 +58,42 @@ if (data.currentWeek===13) for (const team of teams) {
 }
 for (const x of data.weeks[14].flat()) x.points=999;
 assert.deepEqual(standings(data),teams);
-let seed=1234;
-function random() { seed=(Math.imul(seed,1664525)+1013904223)>>>0; return seed/2**32; }
+// Materialize the best and worst compatible score vectors independently.
+// Within each score group, median and H2H wins give a topological order.
+const vertices=[];
+for (let bits=0;bits<1<<18;bits++) {
+  const top=teams.map((_,i)=>(bits>>(3*(i>>1)+1+i%2))&1);
+  if (top.reduce((a,b)=>a+b)!==6) continue;
+  const won=teams.map((_,i)=>((bits>>(3*(i>>1)))&1)^(i%2));
+  if (top.some((v,i)=>v>top[i^1] && !won[i])) continue;
+  vertices.push({bits,top,won});
+}
 for (const [t,team] of teams.entries()) {
-  const list=solve(teams,team.id);
-  const unique=new Set();
-  for (let i=0;i<list.length;i+=2) {
-    const m=list[i], v=list[i+1];
-    unique.add((BigInt(m)<<29n)|BigInt(v));
-    assert.equal(v&~m,0);
-    if (i<40) assert.equal(conditions(teams,team.id,m,v).length,m.toString(2).replaceAll('0','').length);
+  const covers=[0,1,2,3].map(target=>solve(teams,team.id,target));
+  for (const cards of covers) for (let i=0;i<cards.length;i+=2) {
+    assert.equal(cards[i]>>>18,0);
+    assert.equal(conditions(teams,team.id,cards[i],cards[i+1]).length,
+      cards[i].toString(2).replaceAll('0','').length);
   }
-  assert.equal(unique.size,list.length/2);
-  // Score actual weeks independently, with narrow and very wide PF swings.
-  for (let trial=0;trial<500;trial++) {
-    const scores=teams.map(()=>random()*(trial%2?12000:150000));
-    const median=scores.slice().sort((a,b)=>a-b)[5];
-    const wins=teams.map((x,i)=>x.wins+(scores[i]>median)+(scores[i]>scores[i^1]));
-    const pf=teams.map((x,i)=>x.pf+scores[i]);
-    let bits=0, ahead=0, p=18;
-    for (let i=0;i<12;i++) {
-      const j=3*(i>>1);
-      if (!(i%2) && scores[i]>scores[i+1]) bits|=1<<j;
-      if (scores[i]>median) bits|=1<<(j+1+i%2);
-      if (i===t) continue;
-      if (pf[i]>pf[t]) bits|=1<<p;
-      p++;
-      if (wins[i]>wins[t] || (wins[i]===wins[t] && pf[i]>pf[t])) ahead++;
-    }
-    let hit=false;
-    for (let i=0;i<list.length;i+=2) if ((bits&list[i])===list[i+1]) { hit=true; break; }
-    assert.equal(hit,ahead<6,team.name);
+  for (const {bits,top,won} of vertices) {
+    const wins=teams.map((x,i)=>x.wins+top[i]+won[i]);
+    const ranks=[false,true].map(best=>{
+      const pf=teams.map((x,i)=>{
+        // Teams forced onto the unfavorable side of the target score sit
+        // within one historical PF unit. The rest get a decisive PF swing.
+        const near=best ? top[i]>top[t] || (i===(t^1) && won[i])
+                        : top[i]<top[t] || (i===(t^1) && !won[i]);
+        const band=i===t?0:(near?1:-10000000)*(best?1:-1);
+        return x.pf+band*.25+(top[i]*32+won[i]*16+i)/1000;
+      });
+      return 1+teams.filter((_,i)=>wins[i]>wins[t] || (wins[i]===wins[t] && pf[i]>pf[t])).length;
+    });
+    const expected=[ranks[0]<=6,ranks[1]>6,ranks[0]<=2,ranks[1]>2];
+    covers.forEach((cards,target)=>{
+      let covered=false;
+      for (let k=0;k<cards.length;k+=2) if ((bits&cards[k])===cards[k+1]) { covered=true; break; }
+      assert.equal(covered,expected[target],team.name+' at vertex '+bits+' target '+target);
+    });
   }
-  console.log(team.name,list.length/2);
+  console.log(team.name,covers.map(c=>c.length/2));
 }
